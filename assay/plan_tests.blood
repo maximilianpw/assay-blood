@@ -1,0 +1,73 @@
+namespace assay
+
+const GOOD_PLAN: str = r#"
+app = "shop"
+stages = ["preview-*", "nightly"]
+subject = "git rev-parse HEAD"
+root = ".."
+[[step]]
+check = "answers"
+run = "true"
+wait = "2m"
+"#
+
+fn refusal_of(text: str) -> str {
+    try { let _ = parse_plan(text, "/x/assay.toml")?; "" } catch { PlanError { why } => why }
+}
+
+test "a plan says which stages it may touch" {
+    let plan = parse_plan(GOOD_PLAN, "/x/ops/assay.toml")?
+    assert plan.root == "/x"
+    assert plan.steps[0].wait_ns == 120 * SECOND
+    for stage in ["preview-1", "preview-abc", "nightly"] {
+        std.test.assert_msg(plan.allows(stage), "\"$stage\" is refused")
+    }
+    for stage in ["production", "preview-", "preview-../x", "nightly-2", "Preview-1", "-preview", ""] {
+        std.test.assert_msg(!plan.allows(stage), "\"$stage\" is allowed")
+    }
+}
+
+test "a stage the plan doesn't name is refused" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "answers"
+                run = "true"
+            "#
+            assert box.run(plan, stage: "production")?.refused.contains("may only touch preview-*")
+            assert box.run(plan, stage: "preview-PR_2")?.refused.contains("small letters, digits and dashes")
+        }?
+    }
+}
+
+test "a plan that would be misread is refused" {
+    assert refusal_of("${GOOD_PLAN}timeout = '3s'").contains("unknown key \"timeout\"")
+    assert refusal_of("${GOOD_PLAN}[[down]]\ndo = 'answers'\nrun = 'true'").contains("two steps are called \"answers\"")
+    assert refusal_of("${GOOD_PLAN}[[step]]\ndo = 'a'\ncheck = 'b'\nrun = 'true'").contains("either do")
+    assert refusal_of("${GOOD_PLAN}[[step]]\ndo = 'a'").contains("needs run")
+    assert refusal_of("${GOOD_PLAN}every = '0s'").contains("every can't be 0s")
+    assert refusal_of(GOOD_PLAN.replace("2m", "2 minutes")).contains("is not a time")
+    assert refusal_of(GOOD_PLAN.replace("shop", "../shop")).contains("small letters")
+    assert refusal_of(GOOD_PLAN.replace(r#"["preview-*", "nightly"]"#, "[]")).contains("stages is empty")
+    assert refusal_of(GOOD_PLAN.replace("\"..\"", "2")).contains("root must be a folder")
+    assert refusal_of("app = ").contains("/x/assay.toml:1")
+}
+
+test "a plan can run in a folder that is a link, but not in one that is missing" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let steps = r#"
+                [[step]]
+                check = "answers"
+                run = "true"
+            "#
+            std.sys.Fs.symlink(box.folder, box.path("link"))?
+            box.write("linked.toml", "root = \"link\"\n${plan_text(steps)}")?
+            assert act(box.roots(), read_plan(box.path("linked.toml"))?, "preview-1", .Run { keep: false, again: false })? == 0
+            box.write("missing.toml", "root = \"nowhere\"\n${plan_text(steps)}")?
+            let status: Option<u8> = try act(box.roots(), read_plan(box.path("missing.toml"))?, "preview-2", .Run { keep: false, again: false })
+            assert status is .None
+        }?
+    }
+}

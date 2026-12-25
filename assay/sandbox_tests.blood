@@ -1,0 +1,98 @@
+namespace assay
+
+// What the other test files share. There are no tests in it.
+
+/// A folder with a build called b1, where a plan can run without a real stage.
+struct Sandbox {
+    folder: str,
+}
+
+struct RunOptions {
+    stage: str = "preview-1",
+    keep: bool = false,
+    again: bool = false,
+    subject: str = "cat build",
+    plan: str = "assay.toml",
+}
+
+struct Seen {
+    status: u8,
+    /// Why it wouldn't start, or empty.
+    refused: str,
+    said: str,
+}
+
+fn in_sandbox(body: |Sandbox| -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    std.test.with_temp_dir("assay-") { folder =>
+        let box = Sandbox { folder: folder.clone() }
+        box.write("build", "b1")?
+        body(box)?
+    }?
+}
+
+fn Sandbox.path(box: Sandbox, name: str) -> str { std.path.join(box.folder, name) }
+
+fn Sandbox.roots(box: Sandbox) -> Roots { Roots { state: box.path("state"), memory: box.path("memory") } }
+
+fn Sandbox.write(box: Sandbox, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(box.path(name), text)?
+}
+
+fn Sandbox.has(box: Sandbox, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(box.path(name))?
+}
+
+/// Empty when there is no such file, so that an assertion shows what was expected.
+fn Sandbox.text_of(box: Sandbox, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(box.path(name)) ?? ""
+}
+
+fn Sandbox.reboot(box: Sandbox) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(box.path("memory"))?
+}
+
+fn plan_text(steps: str, subject: str = "cat build") -> str {
+    """
+app = "shop"
+stages = ["preview-*"]
+subject = "$subject"
+$steps
+"""
+}
+
+fn Sandbox.run(box: Sandbox, steps: str, options: RunOptions = RunOptions {}) -> Seen
+    needs { Machine } fails { PlanError, JournalError, regex.Refused, std.sys.IoError, std.Malformed }
+{
+    box.start(options.plan, plan_text(steps, options.subject), options.stage, .Run { keep: options.keep, again: options.again })?
+}
+
+fn Sandbox.down(box: Sandbox, steps: str, options: RunOptions = RunOptions {}) -> Seen
+    needs { Machine } fails { PlanError, JournalError, regex.Refused, std.sys.IoError, std.Malformed }
+{
+    box.start(options.plan, plan_text(steps, options.subject), options.stage, .Down)?
+}
+
+fn Sandbox.start(box: Sandbox, file: str, plan: str, stage: str, action: Action) -> Seen
+    needs { Machine } fails { PlanError, JournalError, regex.Refused, std.sys.IoError, std.Malformed }
+{
+    box.write(file, plan)?
+    let parsed = read_plan(box.path(file))?
+    provide { std.sys.Stdio.Capture } {
+        let refused = ""
+        let status = try { act(box.roots(), parsed, stage, action)? } catch {
+            Refusal { why } => { refused = why; REFUSED },
+            Interrupted { signal } => 128 + signal.to_u8(),
+            _ => ?,
+        }
+        Seen { status, refused, said: std.sys.Stdio.Capture.stdout_text()? }
+    }
+}
+
+fn Sandbox.last_record(box: Sandbox, stage: str = "preview-1") -> Record needs { std.sys.Fs } fails { JournalError } {
+    let records = records_of(box.path("state/shop/$stage"))?
+    records.pop() ?? fail JournalError { why: "$stage has no record" }
+}
+
+fn Record.text_of(record: Record, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(record.folder, name))?
+}

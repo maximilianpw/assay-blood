@@ -1,0 +1,203 @@
+namespace assay
+
+test "a proved stage stays only when asked to" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo x >> created"
+                [[down]]
+                do = "destroy"
+                run = "echo x >> destroyed"
+            "#
+            assert box.run(plan, keep: true)?.status == 0
+            assert !box.has("destroyed")?
+            assert box.run(plan)?.status == 0
+            assert box.text_of("created") == "x\n"
+            assert box.text_of("destroyed") == "x\n"
+        }?
+    }
+}
+
+test "taking down tries everything, and forgets the credentials only when all of it worked" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo credential-1 > $ASSAY_SECRETS/db"
+                [[down]]
+                do = "destroy the app"
+                run = "test -e fixed || exit 1"
+                [[down]]
+                do = "destroy the database"
+                run = "cat $ASSAY_SECRETS/db > /dev/null && echo x >> dropped"
+            "#
+            let credential = "memory/shop/preview-1/secrets/db"
+            assert box.run(plan)?.status == 6
+            assert box.text_of("dropped") == "x\n"
+            assert box.has(credential)?
+            assert box.last_record()?.left_up()
+            box.write("fixed", "")?
+            assert box.down(plan)?.status == 0
+            assert box.text_of("dropped") == "x\n"
+            assert !box.has(credential)?
+            assert !box.last_record()?.left_up()
+        }?
+    }
+}
+
+test "a removal that was cut off is finished before anything is built again" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo x >> created"
+                [[down]]
+                do = "destroy"
+                run = "test -e fixed || exit 1"
+            "#
+            assert box.run(plan)?.status == 6
+            let record = box.last_record()?
+            assert !record.text_of("down.txt")?.contains("Go on")
+            assert box.run(plan)?.refused.contains("being taken down")
+            box.write("fixed", "")?
+            assert box.down(plan)?.status == 0
+            assert box.text_of("created") == "x\n"
+            assert record.text_of("report.txt")?.contains("preview-1: proved")
+            assert record.text_of("down.txt")?.contains("taken down")
+        }?
+    }
+}
+
+test "what a removal left behind is removed again, and the build stays refuted" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "answers"
+                run = "exit $ASSAY_REFUTED"
+                [[down]]
+                do = "destroy"
+                run = "echo x >> tried; test -e fixed && touch gone; true"
+                [[down]]
+                check = "is gone"
+                run = "test -e gone || exit $ASSAY_REFUTED"
+            "#
+            assert box.run(plan)?.status == 1
+            assert box.down(plan)?.status == 6
+            box.write("fixed", "")?
+            assert box.down(plan)?.status == 0
+            assert box.text_of("tried") == "x\nx\n"
+            assert box.last_record()?.outcome == .Refuted
+        }?
+    }
+}
+
+test "removing what isn't there doesn't block the stage" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo DB=db-1 >> $ASSAY_FACTS"
+                [[down]]
+                do = "destroy"
+                run = "test -n \"$DB\" || { echo no database id; exit 1; }"
+            "#
+            assert box.run(plan)?.status == 0
+            assert box.down(plan)?.status == 6
+            assert !box.last_record()?.left_up()
+            assert box.run(plan)?.status == 0
+        }?
+    }
+}
+
+test "a stage counts as up when removing it failed, also if nothing was created on it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "nothing exists yet"
+                run = "test ! -e db"
+                [[down]]
+                do = "destroy"
+                run = "test -e fixed && rm -f db"
+            "#
+            box.write("db", "")?
+            assert box.run(plan)?.status == 3
+            assert !box.last_record()?.left_up()
+            assert box.down(plan)?.said.contains("Remove it: assay down preview-1")
+            assert box.last_record()?.left_up()
+            box.write("fixed", "")?
+            assert box.down(plan)?.status == 0
+            assert !box.last_record()?.left_up()
+        }?
+    }
+}
+
+test "what a later removal finds is up, although the last one had closed the record" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let create = r#"
+                [[step]]
+                do = "create"
+                run = "touch disk"
+                [[down]]
+                do = "destroy"
+                run = "true"
+            "#
+            let look = r#"
+                [[down]]
+                check = "nothing is left"
+                run = "test ! -e disk || exit ANSWER"
+            "#
+            for answer in ["$$ASSAY_REFUTED", "$$ASSAY_LATER"] {
+                assert box.run(create)?.status == 0
+                assert box.down("$create${look.replace("ANSWER", answer)}")?.status == 6
+                assert box.last_record()?.left_up()
+                assert box.down(create)?.status == 0
+            }
+        }?
+    }
+}
+
+test "a stage can be removed when nobody knows its build" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "true"
+                [[down]]
+                do = "destroy"
+                run = "rm db"
+            "#
+            box.write("db", "")?
+            assert box.run(plan, subject: "exit 1")?.status == REFUSED
+            assert box.down(plan, subject: "exit 1")?.status == 0
+            assert !box.has("db")?
+        }?
+    }
+}
+
+test "a program that is named after its stage can be stopped by that name" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "serve"
+                run = "mkdir -p srv/$ASSAY_STAGE; echo 'sleep 60; true' > srv/$ASSAY_STAGE/server; setsid --wait sh -c 'sh srv/$ASSAY_STAGE/server > /dev/null 2>&1 &'"
+                [[down]]
+                do = "stop"
+                run = "pkill -f \"srv/$ASSAY_STAGE/\"; sleep 0.2"
+                [[down]]
+                check = "nothing runs"
+                run = "if pgrep -f \"/$ASSAY_STAGE/\"; then exit $ASSAY_REFUTED; fi"
+            "#
+            assert box.run(plan, stage: "preview-own")?.status == 0
+        }?
+    }
+}

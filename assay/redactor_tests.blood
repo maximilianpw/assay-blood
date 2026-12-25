@@ -1,0 +1,89 @@
+namespace assay
+
+/// What becomes of `printed` while the secrets folder holds this one file.
+fn shown(file: str, content: str, printed: str) -> str needs { std.sys.Env, std.sys.Fs } fails { regex.Refused, std.sys.IoError } {
+    std.test.with_temp_dir("assay-") { folder =>
+        std.sys.Fs.write_atomic(std.path.join(folder, file), content)?
+        Redactor.open(folder, ["preview-1"])?.hide(printed)
+    }?
+}
+
+test "a value is hidden however its file is written" {
+    provide { std.sys.Host } {
+        for (file, content, secret) in [
+            ("app.env", r#"KEY="-----BEGIN KEY-----\nMIIEvQIBADANBg\n-----END KEY-----\n""#, "MIIEvQIBADANBg"),
+            ("app.env", "STRIPE=live_8f3a2b1c # test mode", "live_8f3a2b1c"),
+            ("app.env", "export NAME='quoted-value-1'", "quoted-value-1"),
+            ("app.env", r#"CREDS="{\"key\":\"hunter2hunter2\"}""#, "hunter2hunter2"),
+            ("url", "postgres://app:S3cretPw99@db.example/shop", "S3cretPw99"),
+            ("url.json", r#"{"url":"postgres://app:p%40ss%2Fw0rd@db/x"}"#, "p@ss/w0rd"),
+            ("pair", "admin:hunter2hunter2", "hunter2hunter2"),
+            ("kube.yaml", "  token: eyJhbGciOi.kube", "eyJhbGciOi.kube"),
+            ("list.yaml", "tokens:\n  - sk_live_abcdef123456", "sk_live_abcdef123456"),
+            ("roles.jsonl", "{\"password\":\"first-1\\\"x\"}\n{\"password\":\"second-2\"}\n", "first-1\"x"),
+            ("aws.json", r#"{"SecretString":"{\"password\":\"Tr0ub4dor-3\"}"}"#, "Tr0ub4dor-3"),
+            ("half.json", "{\"password\":\"cut-off-7", "cut-off-7"),
+        ] {
+            assert shown(file, "$content\n", "it is $secret here")? == "it is <$file> here"
+        }
+    }
+}
+
+test "a value is hidden however it is encoded" {
+    provide { std.sys.Host } {
+        for (secret, printed) in [
+            ("a!b/cd@ef", "a!b%2Fcd%40ef"),
+            ("p@ss/word", "p%40ss/word"),
+            ("p@ss/word", "p%40ss%2Fword"),
+            ("Kx*9(p Q2~v", "Kx*9%28p+Q2%7Ev"),
+            ("Kx*9(p Q2~v", "Kx%2A9%28p+Q2~v"),
+            ("uv<wx&yz12", r"uv\u003cwx\u0026yz12"),
+            (r#"tab\"quote"#, r#"tab\\\"quote"#),
+        ] {
+            assert shown("key", "$secret\n", "k=$printed!")? == "k=<key>!"
+        }
+    }
+}
+
+test "names that aren't secret stay readable" {
+    provide { std.sys.Host } {
+        assert shown("db.json", r#"{"name":"preview-1","key":"abcdef-1"}"#, "preview-1 has abcdef-1")? == "preview-1 has <db.json>"
+        let stage = "APP_STAGE=preview-1 on \"preview-1\""
+        assert shown("app.env", "APP_STAGE=preview-1\nON=\"preview-1\"\n", stage)? == stage
+        let key = "password authentication failed"
+        assert shown("roles.jsonl", "{\"password\":\"first-1\"}\n{\"password\":\"second-2\"}\n", key)? == key
+        for message in [
+            "Error: missing secret: STRIPE_WEBHOOK_KEY",
+            "token=undefined",
+            "authorization: permission denied on zone shop.dev",
+            "missing cookie: session",
+            "Unexpected token: identifier (config)",
+            "Error: invalid token: Unauthorized",
+            "secret: ResourceNotFoundException: no such version",
+            r#"{"api":"http://localhost:8080","by":"me@example.com","status":500}"#,
+            "GET http://localhost:4873/@scope/pkg failed",
+        ] {
+            assert shown("none", "", message)? == message
+        }
+    }
+}
+
+test "a secret nobody put in the folder is hidden by its shape" {
+    provide { std.sys.Host } {
+        for (message, secret) in [
+            (r#"{"password":"correct horse, battery & staple"}"#, "horse"),
+            ("password='kP;Rt&71}pQm'", "71}pQm"),
+            ("password=hunter2hunter2", "hunter2"),
+            ("Authorization: Basic YWJjOmRlZg==", "YWJj"),
+            ("authorization: sk_live_opaque99", "opaque99"),
+            ("Set-Cookie: session=abc123; Path=/", "abc123"),
+            ("GET /callback?code=4/0Adeu5B&scope=x", "0Adeu5B"),
+            ("postgres://me:letters@db/x", "letters"),
+            ("postgres://me:12345678@db/x", "12345678"),
+            ("postgres://me:9pa/ss@db/x", "9pa/ss"),
+            ("token: aBcDeFgHiJkLmNoP", "aBcDeFg"),
+        ] {
+            std.test.assert_msg(!shown("none", "", message)?.contains(secret), "$secret is still shown")
+        }
+    }
+}

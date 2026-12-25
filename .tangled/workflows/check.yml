@@ -1,0 +1,12 @@
+when:
+  - event: push
+    branch: main
+  - event: pull_request
+    branch: '**'
+
+engine: microvm
+image: nixos
+
+steps:
+  - name: Build and test
+    command: nix flake check --print-build-logs

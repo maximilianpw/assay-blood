@@ -1,0 +1,207 @@
+namespace assay
+
+@derive(std.Json, Eq, Show)
+pub struct Fact {
+    name: str,
+    value: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ended {
+    at: str,
+    step: str,
+    verdict: Verdict,
+    why: str,
+    attempts: u64,
+    ms: u64,
+    log: str,
+    facts: Vec<Fact>,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "event", rename_all: "snake_case")
+pub enum Event {
+    /// `facts` come from the build that was on this stage before, whose things are still there.
+    Opened { at: str, app: str, stage: str, subject: str, plan: str, disposable: bool, maybe_up: bool, facts: Vec<Fact> },
+    Resumed { at: str, plan: str, disposable: bool },
+    Started { at: str, step: str, changes: bool, down: bool },
+    Ended { result: Ended },
+    Concluded { at: str, outcome: Outcome },
+    Closed { at: str, why: str },
+}
+
+/// What a record's steps may have found or left on the stage. Taking it down doesn't reset this: ask `left_up`.
+@derive(Copy, Eq, Show)
+pub enum OnStage {
+    Nothing,
+    /// What was there before this build. None of its own steps has changed anything yet.
+    Leftovers,
+    ThisBuild,
+}
+
+/// What one build did on one stage, folded from its journal. Nothing else is stored.
+pub struct Record {
+    folder: str,
+    app: str = "",
+    stage: str = "",
+    subject: str = "",
+    /// The plan that may take the stage down, which is an earlier one when this build's has no [[down]].
+    plan: str = "",
+    opened_at: str = "",
+    /// Whether `plan` has a [[down]].
+    disposable: bool = false,
+    on_stage: OnStage = .Nothing,
+    taking_down: bool = false,
+    running: Option<str> = .None,
+    /// How often a step was started, which numbers the logs.
+    starts: u64 = 0,
+    /// The newest result per step since the stage last went up or down.
+    ended: Map<str, Ended> = Map.new(),
+    /// The newest pass or refutation per step. Unlike `ended`, this survives taking the stage down.
+    answers: Map<str, Ended> = Map.new(),
+    facts: Vec<Fact> = [],
+    outcome: Outcome = .Unfinished,
+    closed: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct JournalError {
+    why: str,
+}
+
+pub fn Record.result_of(record: Record, step: str) -> Option<view Ended> { record.ended.get_view(step) }
+
+pub fn Record.has_passed(record: Record, step: str) -> bool {
+    record.result_of(step) is .Some(result) && result.verdict == .Passed
+}
+
+pub fn Record.any_ended(record: Record, steps: Vec<Step>, kind: StepKind) -> bool {
+    steps.any { step => step.kind == kind && record.result_of(step.name) is .Some(_) }
+}
+
+/// Whether one of them gave an answer, and it wasn't good.
+pub fn Record.any_failed(record: Record, steps: Vec<Step>, kind: StepKind) -> bool {
+    steps.any { step =>
+        step.kind == kind && record.result_of(step.name) is .Some(result) && (result.verdict is .Refuted | .Late | .Broken)
+    }
+}
+
+pub fn Record.left_up(record: Record) -> bool { record.disposable && record.on_stage != .Nothing && !record.closed }
+
+fn Record.apply(mut record: Record, move event: Event) {
+    match move event {
+        .Opened { at, app, stage, subject, plan, disposable, maybe_up, facts } => {
+            record.opened_at = at
+            record.app = app
+            record.stage = stage
+            record.subject = subject
+            record.plan = plan
+            record.disposable = disposable
+            record.on_stage = if maybe_up { .Leftovers } else { .Nothing }
+            record.facts = facts
+        }
+        .Resumed { plan, disposable, .. } => {
+            record.plan = plan
+            record.disposable = disposable
+        }
+        .Started { step, changes, down, .. } => {
+            // Taking the stage down undoes what the steps did, and running them again undoes that.
+            if down != record.taking_down { record.ended.clear() }
+            // Something was asked or done here before, so a removal that fails may have left something.
+            if down && !record.taking_down && record.starts > 0 && record.on_stage == .Nothing { record.on_stage = .Leftovers }
+            record.taking_down = down
+            if !down { record.outcome = .Unfinished }
+            if changes && !down { record.on_stage = .ThisBuild }
+            record.running = .Some(step)
+            record.starts += 1
+        }
+        .Ended { result } => {
+            record.running = .None
+            for fact in result.facts { remember(mut record.facts, fact) }
+            if record.taking_down && (result.verdict is .Refuted | .Late) && record.on_stage == .Nothing { record.on_stage = .Leftovers }
+            if !record.taking_down && result.verdict is .Passed | .Refuted {
+                record.answers.insert(result.step.clone(), result.clone())
+            }
+            record.ended.insert(result.step.clone(), result)
+        }
+        .Concluded { outcome, .. } => record.outcome = outcome,
+        .Closed { .. } => record.closed = true,
+    }
+}
+
+fn remember(mut facts: Vec<Fact>, fact: Fact) {
+    for i in 0..facts.len() { if facts[i].name == fact.name { facts[i] = fact.clone(); return } }
+    facts.push(fact.clone())
+}
+
+fn journal_path(folder: str) -> str { std.path.join(folder, "journal.jsonl") }
+
+/// The first event arrives whole or not at all, so a folder without a journal is a record that never began.
+pub fn Record.open(folder: str, move opened: Event) -> Record needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace(journal_path(folder), "${std.json.encode(opened)}\n")?
+    let record = Record { folder: folder.clone() }
+    record.apply(move opened)
+    record
+}
+
+pub fn Record.write(mut record: Record, move event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append(journal_path(record.folder), "${std.json.encode(event)}\n")?
+    record.apply(move event)
+}
+
+/// Cuts off a last line that a crash left without its newline. Only for the holder of the stage's lock.
+pub fn mend(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = journal_path(folder)
+    let bytes = std.sys.Fs.read(path)?
+    let whole = whole_lines(bytes)
+    if whole == bytes.len() { return }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteNoFollow, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, whole)?
+}
+
+pub fn read_record(folder: str) -> Record needs { std.sys.Fs } fails { JournalError } {
+    let path = journal_path(folder)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail JournalError { why: "$path: ${kind.message()}" },
+    }
+    let record = Record { folder: folder.clone() }
+    let lines = std.text.from_utf8_lossy(bytes[0..whole_lines(bytes)]).split("\n")
+    for i in 0..lines.len() {
+        if lines[i].is_empty() { continue }
+        let event = std.json.decode<Event>(lines[i]) ?? fail JournalError { why: "$path:${i + 1} is damaged. If it isn't the stage's last record, or nothing of that stage is up, move $folder away." }
+        record.apply(move event)
+    }
+    if record.opened_at.is_empty() { fail JournalError { why: "$path doesn't begin with an opened event" } }
+    record
+}
+
+/// The folder of every record of a stage, oldest first.
+pub fn folders_of(stage_folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let folders = [folder.clone() for folder in subfolders(stage_folder) if std.sys.Fs.exists(journal_path(folder)) ?? false]
+    folders.sort()
+    folders
+}
+
+pub fn records_of(stage_folder: str) -> Vec<Record> needs { std.sys.Fs } fails { JournalError } {
+    [read_record(folder)? for folder in folders_of(stage_folder)]
+}
+
+/// The refutations of `subject` by these steps that no later pass has answered, over every stage of the app.
+pub fn standing_refutations(app_folder: str, subject: str, steps: Vec<Step>) -> Vec<Ended> needs { std.sys.Fs } fails { JournalError } {
+    let newest: Map<str, Ended> = Map.new()
+    for stage_folder in subfolders(app_folder) {
+        let here: Map<str, Ended> = Map.new()
+        for record in records_of(stage_folder)? {
+            if record.subject != subject { continue }
+            for answer in record.answers.values_view() { here.insert(answer.step.clone(), answer.clone()) }
+        }
+        for answer in here.values_view() {
+            // Different stages have only the clock to order their answers.
+            if newest.get_view(answer.step) is .Some(known) && known.at > answer.at { continue }
+            newest.insert(answer.step.clone(), answer.clone())
+        }
+    }
+    let asked = [step.name.clone() for step in steps]
+    [answer.clone() for answer in newest.values_view() if answer.verdict == .Refuted && asked.contains(answer.step)]
+}

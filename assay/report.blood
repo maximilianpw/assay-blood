@@ -1,0 +1,41 @@
+namespace assay
+
+pub fn duration_text(ms: u64) -> str {
+    if ms < 60_000 { return "${ms / 1000}.${ms % 1000 / 100}s" }
+    let seconds = ms / 1000
+    if seconds < 3600 { return "${seconds / 60}m ${seconds % 60}s" }
+    "${seconds / 3600}h ${seconds % 3600 / 60}m"
+}
+
+fn padded(text: str, width: u64) -> str {
+    let out = ""
+    out.push_pad_end(text, width, std.text.Char(' '))
+    out
+}
+
+fn step_line(step: Step, record: Record, redactor: Redactor, width: u64) -> str {
+    let .Some(result) = record.result_of(step.name) else { return "  · ${padded(step.name, width)}  not run" }
+    let tries = if result.attempts > 1 { ", ${result.attempts} attempts" } else { "" }
+    // A reason may have been recorded before its secret was known.
+    let why = redactor.hide(result.why)
+    let words = if result.verdict == .Passed { why } else { "${result.verdict.words()}: $why" }
+    "  ${result.verdict.mark()} ${padded(step.name, width)}  ${padded("${duration_text(result.ms)}$tries", 18)}  $words"
+}
+
+pub fn report(record: Record, plan: Plan, redactor: Redactor, next: str) -> str {
+    let steps = if record.taking_down { plan.down.clone() } else { plan.steps.clone() }
+    let headline = if !record.taking_down { record.outcome.words() } else if record.closed { "taken down" } else { "not taken down" }
+    let text = "${record.app} ${record.stage}: $headline\n\n"
+    let width: u64 = 0
+    for step in steps { width = std.num.max(width, step.name.char_count()) }
+    for step in steps { text.push("${step_line(step, record, redactor, width)}\n") }
+    text.push("\nBuild        ${record.subject}\n")
+    for step in steps {
+        let .Some(result) = record.result_of(step.name) else { continue }
+        if result.verdict != .Passed { text.push("Look at      ${std.path.join(record.folder, result.log)}\n") }
+    }
+    if !record.taking_down { for gap in plan.not_covered { text.push("Not covered  $gap\n") } }
+    text.push(next)
+    text.push("Record       ${record.folder}\n")
+    text
+}

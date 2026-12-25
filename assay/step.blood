@@ -1,0 +1,147 @@
+namespace assay
+
+fn settle(mut session: Session, step: Step, down: bool, signals: std.sys.SignalWatcher) -> Verdict
+    needs { Machine } fails { std.sys.IoError, std.Malformed }
+{
+    // A step before may have removed the folder.
+    private_folder(session.places.secrets)?
+    // Emptied before the step is on record, or a crash in between would give it the last step's facts.
+    replace(session.places.facts, "")?
+    session.record.write(.Started { at: now_text(), step: step.name.clone(), changes: step.kind is .Do, down })?
+    say("▸ ${step.name}")
+    let log = log_name(session.record.starts, step.name)
+    let transcript = Transcript.new(std.path.join(session.record.folder, log))
+    // The report names the log, also when nothing gets printed.
+    append(transcript.path, "")?
+
+    let timer = std.time.Timer.start()
+    let (ending, said, attempts) = ask(mut session, step, mut transcript, signals)?
+    if ending is .Interrupted { signal } { session.interrupted_by = .Some(signal) }
+    let (facts, problem) = read_facts(session.places.facts, session.redactor)
+    let (verdict, why) = verdict_on(step, ending, said, problem, session.record)
+    let ms = timer.elapsed_ms()
+    say("${verdict.mark()} ${step.name}  ${duration_text(ms)}  $why\n")
+    session.record.write(.Ended { result: Ended { at: now_text(), step: step.name.clone(), verdict, why, attempts, ms, log, facts } })?
+    verdict
+}
+
+/// Repeats a step while it says "not yet": how it ended, its last line, and the number of attempts.
+/// Each is a new process, so nothing one of them cached can answer twice.
+fn ask(mut session: Session, step: Step, mut transcript: Transcript, signals: std.sys.SignalWatcher) -> (Ending, str, u64)
+    needs { Machine } fails { std.sys.IoError, std.Malformed }
+{
+    let order = Order {
+        run: step.run.clone(), root: session.plan.root.clone(), env: step_env(session),
+        limit_ns: step.limit_ns, running_file: session.places.running.clone(),
+    }
+    let timer = std.time.Timer.start()
+    let attempts: u64 = 0
+    let said_before = ""
+    loop {
+        attempts += 1
+        let from = transcript.raw.len()
+        let ending = attempt(order, mut transcript, mut session.redactor, signals)?
+        let said = session.redactor.hide(transcript.last_line(from))
+        let waited = timer.elapsed_ns()
+        if judge(ending) != .Late || waited >= step.wait_ns { return (ending, said, attempts) }
+        if said != said_before { say("   … not yet: $said") }
+        said_before = said
+        transcript.live = false
+        let pause = std.num.min(step.every_ns, step.wait_ns - waited)
+        if std.sys.Signals.wait(signals, .Some(pause))? is .Some(signal) {
+            return (.Interrupted { signal: signal.number() }, "stopped while waiting", attempts)
+        }
+    }
+}
+
+/// What the step's answer is worth, and why. `problem` is what is wrong with its facts, if anything is.
+fn verdict_on(step: Step, ending: Ending, said: str, problem: str, record: Record) -> (Verdict, str) {
+    let verdict = judge(ending)
+    if verdict == .Stopped { return (.Stopped, said.clone()) }
+    if !problem.is_empty() { return (.Broken, problem.clone()) }
+    if verdict == .Broken {
+        let how = ending_text(ending, step.limit_ns)
+        return (.Broken, if said.is_empty() { how } else { "$how: $said" })
+    }
+    if verdict == .Refuted && record.on_stage == .Leftovers && !record.taking_down {
+        let advice = if record.disposable { "Remove that first: assay down ${record.stage} --plan ${record.plan}" } else { "Ask this after the step that deploys, or accept what the last build left" }
+        return (.Broken, "$said (another build is still on ${record.stage}, so this says nothing about ${record.subject}. $advice)")
+    }
+    (verdict, said.clone())
+}
+
+fn step_env(session: Session) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = [(fact.name.clone(), fact.value.clone()) for fact in session.record.facts]
+    env.push(("ASSAY_STAGE", session.record.stage.clone()))
+    env.push(("ASSAY_SUBJECT", session.record.subject.clone()))
+    env.push(("ASSAY_FACTS", session.places.facts.clone()))
+    env.push(("ASSAY_SECRETS", session.places.secrets.clone()))
+    env.push(("ASSAY_REFUTED", "$REFUTED"))
+    env.push(("ASSAY_LATER", "$LATER"))
+    env
+}
+
+/// The `NAME=value` lines that are good, and what is wrong with the first that isn't.
+fn read_facts(path: str, redactor: Redactor) -> (Vec<Fact>, str) needs { std.sys.Env, std.sys.Fs } {
+    let facts: Vec<Fact> = []
+    let problem = ""
+    let lines = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []).lines()
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() { continue }
+        try { facts.push(fact_of(lines[i], redactor)?) } catch {
+            BadFact { why } => if problem.is_empty() { problem = "line ${i + 1} of $$ASSAY_FACTS $why" },
+        }
+    }
+    (facts, problem)
+}
+
+struct BadFact { why: str }
+
+/// Linux takes no longer variable than 128 KiB, and then no later step could start.
+const LONGEST_FACT: u64 = 100_000
+
+/// Facts go into the journal and into the next steps' environment. A complaint never quotes the line,
+/// which may be a secret.
+fn fact_of(line: str, redactor: Redactor) -> Fact needs { std.sys.Env } fails { BadFact } {
+    if redactor.source_of(line) is .Some(file) { fail BadFact { why: "holds a secret: part of it is also in $file in $$ASSAY_SECRETS, where only the credential itself belongs" } }
+    if redactor.hide(line) != line { fail BadFact { why: "holds a secret; write it to a file in $$ASSAY_SECRETS" } }
+    let sign = line.find("=") ?? 0
+    if sign == 0 { fail BadFact { why: "isn't NAME=value" } }
+    let name = line[0..sign].clone()
+    if !is_fact_name(name) { fail BadFact { why: "has a name that can't be used: take A-Z, 0-9 and _, and not ASSAY_" } }
+    if std.sys.Env.var(name) is .Some(_) { fail BadFact { why: "would replace a variable that already exists" } }
+    if line.len() > LONGEST_FACT || line.contains("\0") { fail BadFact { why: "can't be a variable; write it to a file" } }
+    Fact { name, value: line[sign + 1..line.len()].clone() }
+}
+
+fn is_fact_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("ASSAY_") || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
+    for c in name.chars() {
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+fn ending_text(ending: Ending, limit_ns: u64) -> str {
+    match ending {
+        .Exited { code } => "ended with status $code",
+        .Killed { signal } => "was killed by signal $signal",
+        .OverLimit => "took longer than ${duration_text(limit_ns / 1_000_000)}",
+        .Interrupted { .. } => "was stopped",
+    }
+}
+
+fn log_name(start: u64, step: str) -> str {
+    let number = ""
+    number.push_u64_pad_start(start, 3, std.text.Char('0'))
+    "logs/$number-${file_name(step)}.log"
+}
+
+fn file_name(name: str) -> str {
+    let out = ""
+    for c in name.lower().chars() {
+        let fits = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if fits { out.push_char(c) } else if !out.ends_with("-") { out.push("-") }
+    }
+    if out.len() > 40 { out[0..40].clone() } else { out }
+}

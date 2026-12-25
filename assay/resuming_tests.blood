@@ -1,0 +1,140 @@
+namespace assay
+
+/// Leaves the record as a run does that is killed in the middle of a `do`.
+fn Sandbox.die_during(box: Sandbox, step: str) needs { std.sys.Fs } fails { JournalError, std.sys.IoError } {
+    let record = box.last_record()?
+    record.write(.Started { at: "2026-01-01T00:00:00.000Z", step: step.clone(), changes: true, down: false })?
+}
+
+test "a run goes on at the step that broke and repeats nothing that passed" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo x >> created; echo DB=db-7 >> $ASSAY_FACTS"
+                [[step]]
+                do = "bootstrap"
+                run = "test -e fixed || { echo role does not exist; exit 2; }; echo $DB > used"
+                [[step]]
+                check = "answers"
+                run = "echo asked >> asked"
+            "#
+            let first = box.run(plan)?
+            assert first.status == 3
+            assert first.said.contains("ended with status 2: role does not exist")
+            assert !box.has("asked")?
+            box.write("fixed", "")?
+            assert box.run(plan)?.status == 0
+            assert box.text_of("created") == "x\n"
+            assert box.text_of("used") == "db-7\n"
+            assert box.text_of("asked") == "asked\n"
+        }?
+    }
+}
+
+test "after a crash the cut-off step runs again with the facts it had written" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo ${DB:-none} >> saw; test -e ready || exit 2"
+                [[down]]
+                do = "destroy"
+                run = "echo $DB > destroyed"
+            "#
+            assert box.run(plan)?.status == 3
+            box.die_during("create")?
+            append(journal_path(box.last_record()?.folder), "{\"event\":\"ended\",\"resu")?
+            box.write("memory/shop/preview-1/facts", "DB=db-9\n")?
+            box.write("ready", "")?
+            let seen = box.run(plan)?
+            assert seen.said.contains("cut off during \"create\"")
+            assert seen.status == 0
+            assert box.text_of("saw") == "none\ndb-9\n"
+            assert box.text_of("destroyed") == "db-9\n"
+            assert box.last_record()?.closed
+        }?
+    }
+}
+
+test "a step that passed isn't repeated when the clock was set back" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo x >> created; test -e fixed"
+                [[step]]
+                check = "answers"
+                run = "exit 2"
+            "#
+            assert box.run(plan)?.status == 3
+            let record = box.last_record()?
+            record.write(.Ended { result: Ended { at: "2999-01-01T00:00:00.000Z", step: "create", verdict: .Broken, why: "", attempts: 1, ms: 0, log: "", facts: [] } })?
+            box.write("fixed", "")?
+            assert box.run(plan)?.status == 3
+            assert box.run(plan)?.status == 3
+            assert box.text_of("created") == "x\nx\n"
+        }?
+    }
+}
+
+test "a record from the future isn't followed by an older one" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "true"
+            "#
+            assert box.run(plan)?.status == 0
+            let stage = box.path("state/shop/preview-1")
+            std.sys.Fs.rename(box.last_record()?.folder, std.path.join(stage, "2999-01-01T00-00-00-000Z"))?
+            let record = box.last_record()?
+            record.write(.Closed { at: "2999-01-01T00:00:00.000Z", why: "" })?
+            assert box.run(plan)?.refused.contains("is a record from the future")
+        }?
+    }
+}
+
+test "a reboot is said to have taken the facts with it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "exit 2"
+                [[down]]
+                do = "destroy"
+                run = "true"
+            "#
+            assert box.run(plan)?.status == 3
+            box.die_during("create")?
+            box.reboot()?
+            assert box.down(plan)?.said.contains("Something it created may still be there")
+        }?
+    }
+}
+
+test "a reboot is mentioned when it matters" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo credential-1 > $ASSAY_SECRETS/db"
+                [[step]]
+                check = "answers"
+                run = "test -e $ASSAY_SECRETS/db && false"
+            "#
+            let first = box.run(plan)?
+            assert first.status == 3
+            assert !first.said.contains("reboot")
+            box.reboot()?
+            assert box.run(plan)?.said.contains("emptied by a reboot")
+            assert box.run(plan)?.said.contains("emptied by a reboot")
+        }?
+    }
+}

@@ -1,0 +1,194 @@
+namespace assay
+
+const ROUND_NS: u64 = 50_000_000
+const GRACE_NS: u64 = 5_000_000_000
+
+/// Everything a step printed. The console and the log file only ever get the redacted form.
+pub struct Transcript {
+    path: str,
+    raw: std.bytes.Bytes,
+    written: u64,
+    live: bool,
+}
+
+pub fn Transcript.new(path: str) -> Transcript {
+    Transcript { path: path.clone(), raw: std.bytes.Bytes.new(), written: 0, live: true }
+}
+
+fn Transcript.text(t: Transcript, from: u64, to: u64) -> str { std.text.from_utf8_lossy(t.raw.view_range(from, to)) }
+
+fn Transcript.pass_on(mut t: Transcript, mut redactor: Redactor, end: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let learned = redactor.refresh()?
+    if end > t.written {
+        let text = redactor.hide(t.text(t.written, end))
+        append(t.path, text)?
+        t.written = end
+        if t.live { for line in text.lines() { say("   │ $line") } }
+    }
+    // A secret that appeared just now may stand in lines that are already in the file.
+    if learned && end > 0 { replace(t.path, redactor.hide(t.text(0, end)))? }
+}
+
+pub fn Transcript.last_line(t: Transcript, from: u64) -> str {
+    let said = t.text(from, t.raw.len()).trim()
+    let last_break = said.rfind("\n") ?? return said
+    said[last_break + 1..said.len()].trim()
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+pub struct Order {
+    run: str,
+    root: str,
+    env: Vec<(str, str)>,
+    limit_ns: u64,
+    /// Holds the session while something runs, so a later start can tell that it still does.
+    running_file: str,
+}
+
+/// Runs `sh -c` in a session of its own, without a terminal, and stops what is left of that session.
+pub fn attempt(order: Order, mut transcript: Transcript, mut redactor: Redactor, signals: std.sys.SignalWatcher) -> Ending
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let child = start(order)?
+    // Kept, because `pid()` is 0 once the shell was waited for.
+    let session = child.pid()
+    // What can't be stopped, such as a program of another user, stays on record for the next start.
+    defer { if !session_lives(session) { let _ = try std.sys.Fs.remove(order.running_file) } }
+    defer child.abort()
+    let followed = try follow(mut child, order.limit_ns, mut transcript, mut redactor, signals)
+    // Something left running in the background would keep the pipe open, or fill it for ever.
+    stop_session(mut child, mut transcript, session, signals, followed is .Ok(.Interrupted { .. }))
+    let ending = followed?
+
+    // A program that moved to a session of its own may still hold the pipe open, or fill it.
+    let drained_by = std.sys.Clock.now() + GRACE_NS
+    loop {
+        let before = transcript.raw.len()
+        let open = listen(mut child, mut transcript)?
+        if !open || transcript.raw.len() == before || std.sys.Clock.now() >= drained_by { break }
+    }
+    if whole_lines(transcript.raw.view_of()) < transcript.raw.len() { transcript.raw.push_byte('\n') }
+    transcript.pass_on(mut redactor, transcript.raw.len())?
+    ending
+}
+
+fn start(order: Order) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    // Otherwise the message would be that `sh` can't be found.
+    if !(std.sys.Fs.stat(std.sys.Fs.resolve(order.root)?)?.kind is .Dir) { fail std.sys.IoError { kind: .NotFound, path: order.root.clone() } }
+    let env = std.sys.Env.snapshot().set("ASSAY_RUNNING", order.running_file)?
+    for (name, value) in order.env { env = env.set(name, value)? }
+    let command = std.sys.Command {
+        // stderr goes where stdout goes, which keeps their order. The shell notes itself, because assay could be
+        // killed between starting it and noting it. Not by an argument: `pkill -f STAGE` in a step would match that.
+        args: ["-c", "exec 2>&1; echo $$$$ >| \"$$ASSAY_RUNNING\" || exit 1; unset ASSAY_RUNNING\n${order.run}"],
+        cwd: order.root.clone(),
+        env: .Some(["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()]),
+        ..std.sys.command("sh")
+    }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    std.sys.spawn_io(command, options)?
+}
+
+fn follow(mut child: std.sys.IoChild, limit_ns: u64, mut transcript: Transcript, mut redactor: Redactor, signals: std.sys.SignalWatcher) -> Ending
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let until = std.sys.Clock.now() + limit_ns
+    loop {
+        // Lines wait one round, so that `create-key | tee $ASSAY_SECRETS/key` has most likely written the file before they are shown.
+        let heard = whole_lines(transcript.raw.view_of())
+        let open = listen(mut child, mut transcript)?
+        transcript.pass_on(mut redactor, heard)?
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) { return .Interrupted { signal: signal.number() } }
+        if child.try_wait()? is .Some(exit) { return ending_of(exit) }
+        if std.sys.Clock.now() >= until { return .OverLimit }
+        if !open { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+}
+
+/// Reads for one round and answers whether more may come. At least once, or a stalled machine would look like a
+/// quiet step, and its last line would be lost.
+fn listen(mut child: std.sys.IoChild, mut transcript: Transcript) -> bool needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + ROUND_NS
+    let left = ROUND_NS
+    while left > 0 {
+        let got = try { child.read_stdout_within(mut transcript.raw, left)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return true,
+            _ => ?,
+        }
+        if got == 0 { return false }
+        left = until.saturating_sub(std.sys.Clock.now())
+    }
+    true
+}
+
+fn ending_of(exit: std.sys.Exit) -> Ending {
+    match exit {
+        .Code { code } => .Exited { code },
+        .Signal { number } => .Killed { signal: number },
+        .Unknown => .Killed { signal: 0 },
+    }
+}
+
+/// The processes of a session, from /proc, each with its process group.
+fn members_of(session: u32) -> Vec<(i32, str)> needs { std.sys.Fs } {
+    let members: Vec<(i32, str)> = []
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(entry.name) ?? continue
+        let stat = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/stat") ?? continue)
+        // The name before the last `)` may hold anything. After it: state, parent, group, session.
+        let fields = (stat.rsplit_once(")") ?? continue).after.trim().split(" ")
+        if fields.len() < 4 || fields[0] == "Z" || fields[3] != "$session" { continue }
+        members.push((pid.to_i32(), fields[2].clone()))
+    }
+    members
+}
+
+pub fn session_lives(session: u32) -> bool needs { std.sys.Fs, std.sys.ProcSys } {
+    if !(std.sys.Fs.exists("/proc/self/stat") ?? false) { return send(0 - session.to_i32(), 0) }
+    // Twice, because the first look misses a process that hands over to a child in the middle of it.
+    !members_of(session).is_empty() || !members_of(session).is_empty()
+}
+
+fn send(target: i32, signal: i32) -> bool needs { std.sys.ProcSys } {
+    (try std.sys.ProcSys.send_signal(target, signal)) is .Ok(_)
+}
+
+/// Each process gets the signal once: a second one tells tools like Terraform to drop everything and quit.
+fn signal_session(session: u32, signal: i32) needs { std.sys.Fs, std.sys.ProcSys } {
+    let _ = send(0 - session.to_i32(), signal)
+    // The first process group isn't enough: `timeout` and `set -m` make their own.
+    for (pid, group) in members_of(session) {
+        if group != "$session" { let _ = send(pid, signal) }
+    }
+}
+
+/// Asks a session to end, and ends it after five seconds. Someone who already pressed Ctrl-C can press it
+/// again to skip the wait; a first Ctrl-C is left for the caller, who has to stop the run.
+fn stop_session(mut child: std.sys.IoChild, mut transcript: Transcript, session: u32, signals: std.sys.SignalWatcher, interrupted: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.ProcSys, std.sys.Signals }
+{
+    if !session_lives(session) { return }
+    signal_session(session, std.sys.Signal.Term.number())
+    let until = std.sys.Clock.now() + GRACE_NS
+    while std.sys.Clock.now() < until {
+        // Without /proc, a shell that has ended counts as alive until it is waited for.
+        let _ = try child.try_wait()
+        if !session_lives(session) { return }
+        if interrupted && (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break }
+        // Keep reading, or a step that prints while it cleans up would block on a full pipe.
+        let open = listen(mut child, mut transcript) ?? false
+        if !open { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    // Again and again, because a process may start another one between the look and the signal.
+    for _ in 0..50 {
+        signal_session(session, std.sys.SIGKILL)
+        let _ = try child.try_wait()
+        if !session_lives(session) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}

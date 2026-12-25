@@ -1,0 +1,85 @@
+namespace assay
+
+/// What running one step established. A step that ends in any way it didn't choose is `Broken`:
+/// that says something about the step, never about the app.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Verdict { Passed, Refuted, Late, Broken, Stopped }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Proved, Refuted, Broken, Late, Stopped, Unfinished }
+
+/// No program ends with this by accident: curl goes past 100, shells use 126 to 192, systemd 200 to 243.
+pub const REFUTED: u8 = 199
+/// `EX_TEMPFAIL`.
+pub const LATER: u8 = 75
+
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Exited { code: u8 },
+    Killed { signal: u8 },
+    OverLimit,
+    Interrupted { signal: i32 },
+}
+
+pub fn judge(ending: Ending) -> Verdict {
+    match ending {
+        .Exited { code: 0 } => .Passed,
+        .Exited { code: REFUTED } => .Refuted,
+        .Exited { code: LATER } => .Late,
+        .Exited { .. } | .Killed { .. } | .OverLimit => .Broken,
+        .Interrupted { .. } => .Stopped,
+    }
+}
+
+/// `verdicts` holds one entry per step that ran or had passed before; `planned` counts all steps.
+pub fn conclude(verdicts: Vec<Verdict>, planned: u64) -> Outcome {
+    if verdicts.contains(.Stopped) { return .Stopped }
+    if verdicts.contains(.Refuted) { return .Refuted }
+    if verdicts.contains(.Broken) { return .Broken }
+    if verdicts.contains(.Late) { return .Late }
+    if verdicts.len() < planned { .Unfinished } else { .Proved }
+}
+
+pub fn Outcome.exit_status(outcome: Outcome) -> u8 {
+    match outcome {
+        .Proved => 0,
+        .Refuted => 1,
+        .Broken => 3,
+        .Late => 4,
+        .Unfinished => 5,
+        .Stopped => 130,
+    }
+}
+
+pub fn Verdict.mark(verdict: Verdict) -> str {
+    match verdict {
+        .Passed => "✓",
+        .Refuted => "✗",
+        .Late => "…",
+        .Broken => "!",
+        .Stopped => "■",
+    }
+}
+
+pub fn Verdict.words(verdict: Verdict) -> str {
+    match verdict {
+        .Passed => "passed",
+        .Refuted => "refuted",
+        .Late => "not yet",
+        .Broken => "the step broke",
+        .Stopped => "stopped",
+    }
+}
+
+pub fn Outcome.words(outcome: Outcome) -> str {
+    match outcome {
+        .Proved => "proved",
+        .Refuted => "refuted",
+        .Broken => "undecided: a step broke",
+        .Late => "undecided: something never became ready",
+        .Unfinished => "unfinished",
+        .Stopped => "stopped",
+    }
+}

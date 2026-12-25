@@ -1,0 +1,221 @@
+namespace assay
+
+test "two runs can't share a stage" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let places = places_of(box.roots(), "shop", "preview-1")?
+            let .Some(lock) = try_lock(places.lock)? else { return std.test.fail_msg("the lock was taken") }
+            defer std.sys.Fs.close_quiet(move lock)
+            let seen = box.run(r#"
+                [[step]]
+                check = "answers"
+                run = "true"
+            "#)?
+            assert seen.refused == "another assay is working on shop preview-1"
+        }?
+    }
+}
+
+test "a new build on a stage that is still up can take the old one's things down" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let create = r#"
+                [[step]]
+                do = "create"
+                run = "echo DB=db-1 >> $ASSAY_FACTS; exit 2"
+            "#
+            let probe = r#"
+                [[step]]
+                check = "builds"
+                run = "exit 2"
+            "#
+            let destroy = r#"
+                [[down]]
+                do = "destroy"
+                run = "echo $DB > destroyed"
+            "#
+            assert box.run("$create$destroy")?.status == 3
+            box.write("build", "b2")?
+            assert box.run("$probe$destroy")?.status == 3
+            assert box.last_record()?.subject == "b2"
+            assert box.last_record()?.left_up()
+            assert box.down("$probe$destroy")?.status == 0
+            assert box.text_of("destroyed") == "db-1\n"
+            assert !box.last_record()?.left_up()
+        }?
+    }
+}
+
+test "a record that was moved to another stage is refused" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "echo DB=db-1 >> $ASSAY_FACTS; exit 2"
+                [[down]]
+                do = "destroy"
+                run = "echo $DB > destroyed"
+            "#
+            assert box.run(plan, stage: "preview-2")?.status == 3
+            std.sys.Fs.rename(box.path("state/shop/preview-2"), box.path("state/shop/preview-1"))?
+            assert box.down(plan)?.refused.contains("is a record of shop preview-2, not of shop preview-1")
+            assert !box.has("destroyed")?
+        }?
+    }
+}
+
+test "a stage that is up keeps an open record when a new build can't get one" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "create"
+                run = "exit 2"
+                [[down]]
+                do = "destroy"
+                run = "true"
+            "#
+            assert box.run(plan)?.status == 3
+            box.write("build", "b2")?
+            let failed = try { let _ = box.run(plan, subject: "chmod 500 state/shop/preview-1; cat build")?; false } catch {
+                std.sys.IoError { .. } => true,
+                _ => ?,
+            }
+            assert failed
+            assert box.last_record()?.left_up()
+            let unlock = r#"
+                [[step]]
+                do = "unlock, or the sandbox can't be deleted"
+                run = "chmod 700 state/shop/preview-1"
+            "#
+            assert box.run(unlock, stage: "preview-2")?.status == 0
+        }?
+    }
+}
+
+test "a plan without a down step doesn't make a leftover stage look permanent" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let whole = r#"
+                [[step]]
+                do = "create"
+                run = "exit 2"
+                [[down]]
+                do = "destroy"
+                run = "true"
+            "#
+            let smoke = r#"
+                [[step]]
+                check = "answers"
+                run = "true"
+            "#
+            assert box.run(whole)?.status == 3
+            assert box.run(smoke, plan: "smoke.toml")?.status == 0
+            assert box.last_record()?.left_up()
+            box.write("build", "b2")?
+            assert box.run(smoke, plan: "smoke.toml")?.status == 0
+            assert box.last_record()?.left_up()
+        }?
+    }
+}
+
+test "a second plan can't remove what the first one made" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let first = r#"
+                [[step]]
+                do = "create"
+                run = "touch db"
+                [[down]]
+                do = "destroy"
+                run = "rm db"
+            "#
+            let second = r#"
+                [[step]]
+                check = "answers"
+                run = "true"
+                [[down]]
+                do = "remove the test user"
+                run = "true"
+            "#
+            assert box.run(first, keep: true)?.status == 0
+            assert box.run(second, plan: "second.toml")?.refused.contains("removes it in another way")
+            assert box.down(second, plan: "second.toml")?.refused.contains("removes it in another way")
+            box.write("assay.toml", "app = ")?
+            assert box.down(second, plan: "second.toml")?.refused.contains("can't be read now")
+            assert box.down(first)?.status == 0
+        }?
+    }
+}
+
+test "what the last build left on a stage isn't held against the next one" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "nothing exists"
+                run = "test ! -e db || { echo db is there; exit $ASSAY_REFUTED; }"
+                [[step]]
+                do = "create"
+                run = "touch db"
+                [[step]]
+                check = "answers"
+                run = "test `cat build` = b2 || exit $ASSAY_REFUTED"
+                [[down]]
+                do = "destroy"
+                run = "rm -f db"
+            "#
+            assert box.run(plan)?.status == 1
+            box.write("build", "b2")?
+            let seen = box.run(plan)?
+            assert seen.status == 3
+            assert seen.said.contains("another build is still on preview-1")
+            assert box.down(plan)?.status == 0
+            assert box.run(plan)?.status == 0
+        }?
+    }
+}
+
+test "a stage that nothing removes isn't removed by another plan" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let staying = r#"
+                [[step]]
+                do = "create"
+                run = "touch db"
+            "#
+            let destroy = r#"
+                [[down]]
+                do = "destroy"
+                run = "rm db"
+            "#
+            assert box.run(staying)?.status == 0
+            assert box.run("$staying$destroy", plan: "smoke.toml")?.refused.contains("has no [[down]]")
+            assert box.run(staying, plan: "smoke.toml")?.status == 0
+            assert box.run("$staying$destroy", plan: "smoke.toml")?.refused.contains("has no [[down]]")
+            assert box.down("$staying$destroy")?.status == 0
+            assert !box.has("db")?
+        }?
+    }
+}
+
+test "advice on a stage that stays doesn't send anyone to a removal it doesn't have" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "answers the new way"
+                run = "test `cat build` = b1 || exit $ASSAY_REFUTED"
+                [[step]]
+                do = "deploy"
+                run = "true"
+            "#
+            assert box.run(plan)?.status == 0
+            box.write("build", "b2")?
+            let seen = box.run(plan)?
+            assert seen.status == 3
+            assert seen.said.contains("Ask this after the step that deploys")
+        }?
+    }
+}

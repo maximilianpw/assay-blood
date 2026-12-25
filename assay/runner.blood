@@ -1,0 +1,155 @@
+namespace assay
+
+@derive(Eq, Show)
+pub struct Refusal {
+    why: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Run { keep: bool, again: bool }, Down }
+
+/// Ctrl-C before the first step was started.
+@derive(Copy, Eq, Show)
+pub struct Interrupted {
+    signal: i32,
+}
+
+struct Session {
+    plan: Plan,
+    places: Places,
+    redactor: Redactor,
+    record: Record,
+    interrupted_by: Option<i32>,
+}
+
+const NOT_TAKEN_DOWN: u8 = 6
+
+bundle Machine = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+
+pub fn act(roots: Roots, plan: Plan, stage: str, action: Action) -> u8
+    needs { Machine } fails { Refusal, Interrupted, JournalError, regex.Refused, std.sys.IoError, std.Malformed }
+{
+    if !is_plain_name(stage) { fail Refusal { why: "\"$stage\" can't be a stage: use small letters, digits and dashes" } }
+    if !plan.allows(stage) { fail Refusal { why: "${plan.path} may only touch ${std.text.join(plan.stages, ", ")}, not \"$stage\"" } }
+    let places = places_of(roots, plan.app, stage)?
+    let .Some(lock) = try_lock(places.lock)? else { fail Refusal { why: "another assay is working on ${plan.app} $stage" } }
+    defer std.sys.Fs.close_quiet(move lock)
+    refuse_if_orphaned(places)?
+    let watched: Vec<std.sys.Signal> = [.Int, .Term]
+    if !hangup_is_ignored() { watched.push(.Hup) }
+    let signals = std.sys.Signals.open(watched)?
+    defer std.sys.Signals.close(move signals)?
+    act_watched(plan, stage, places, action, signals)?
+}
+
+/// As under `nohup`. Watching the signal would report it all the same.
+fn hangup_is_ignored() -> bool needs { std.sys.ProcSys } {
+    let ignore: u64 = 1
+    let before = std.sys.ProcSys.signal(1, ignore)
+    if before != ignore { let _ = std.sys.ProcSys.signal(1, before) }
+    before == ignore
+}
+
+fn refuse_if_orphaned(places: Places) needs { std.sys.Fs, std.sys.ProcSys } fails { Refusal } {
+    let text = std.sys.Fs.read_text(places.running) ?? return
+    let session = std.num.parse_u64(text.trim()) ?? return
+    if session_lives(session.to_u32()) {
+        fail Refusal { why: "a step of an earlier run may still be working. Look at it with: ps -o pid,etime,args -g $session\nWait for it or stop it. If it is something else, delete ${places.running}" }
+    }
+}
+
+/// With the stage locked, and signals watched.
+fn act_watched(plan: Plan, stage: str, places: Places, action: Action, signals: std.sys.SignalWatcher) -> u8
+    needs { Machine } fails { Refusal, Interrupted, JournalError, regex.Refused, std.sys.IoError, std.Malformed }
+{
+    let redactor = Redactor.open(places.secrets, [plan.app.clone(), stage.clone()])?
+    if action is .Down && plan.down.is_empty() { fail Refusal { why: "${plan.path} has no [[down]] step, so nothing removes $stage. If it has to go, add the steps for that." } }
+    for folder in folders_of(places.stage_folder) { mend(folder)? }
+    let record = record_for(plan, stage, places, action, mut redactor, signals)?
+    let session = Session { plan: plan.clone(), places: places.clone(), redactor, record, interrupted_by: .None }
+    let status = match action {
+        .Down => take_down(mut session, signals)?,
+        .Run { keep, .. } => {
+            let outcome = go_through(mut session, action, signals)?
+            if outcome == .Proved && !keep && session.record.left_up() && !plan.down.is_empty() {
+                show_report(session, "")?
+                say("Proved, so the stage goes away now.\n")
+                take_down(mut session, signals)?
+            } else {
+                outcome.exit_status()
+            }
+        }
+    }
+    show_report(session, what_next(session))?
+    if session.interrupted_by is .Some(signal) { 128 + signal.to_u8() } else { status }
+}
+
+fn what_next(session: Session) -> str needs { std.sys.Fs } {
+    let record = session.record
+    if !record.left_up() { return "" }
+    let remove = "Remove it: assay down ${record.stage} --plan ${record.plan}\n"
+    if record.taking_down || record.outcome == .Proved { return "Still up     $remove" }
+    let refuted = standing_refutations(session.places.app_folder, record.subject, session.plan.steps) ?? []
+    let again = if refuted.is_empty() { "" } else { " --again" }
+    "Still up     Go on: assay run ${record.stage}$again --plan ${session.plan.path}\n             $remove"
+}
+
+fn show_report(session: Session, next: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = report(session.record, session.plan, session.redactor, next)
+    let name = if session.record.taking_down { "down.txt" } else { "report.txt" }
+    replace(std.path.join(session.record.folder, name), text)?
+    say("\n$text")
+}
+
+/// Always with three decimals, so times and the folders named after them sort as text.
+fn now_text() -> str needs { std.sys.Clock } {
+    let to_the_nanosecond = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%FT%T.%N")
+    "${to_the_nanosecond[0..to_the_nanosecond.len() - 6]}Z"
+}
+
+fn take_down(mut session: Session, signals: std.sys.SignalWatcher) -> u8 needs { Machine } fails { std.sys.IoError, std.Malformed } {
+    if go_through(mut session, .Down, signals)? != .Proved { return NOT_TAKEN_DOWN }
+    std.sys.Fs.remove_tree(session.places.secrets)?
+    session.record.write(.Closed { at: now_text(), why: "taken down" })?
+    0
+}
+
+fn go_through(mut session: Session, action: Action, signals: std.sys.SignalWatcher) -> Outcome
+    needs { Machine } fails { std.sys.IoError, std.Malformed }
+{
+    let down = action is .Down
+    let again = action is .Run { again: true, .. }
+    let steps = if down { session.plan.down.clone() } else { session.plan.steps.clone() }
+    let verdicts: Vec<Verdict> = []
+    // A check before the first `do`, such as "nothing exists yet", can't be repeated once a `do` has run.
+    let repeatable = !session.record.any_ended(steps, .Do)
+    // When a check found something left behind, whatever claimed to have removed it has to try again.
+    let left_behind = down && session.record.any_failed(steps, .Check)
+    for step in steps {
+        if step.kind is .Do { repeatable = true }
+        let ask_again = left_behind || (again && repeatable && step.kind is .Check)
+        let passed_before = session.record.taking_down == down && session.record.has_passed(step.name)
+        if passed_before && !ask_again {
+            verdicts.push(.Passed)
+            say("✓ ${step.name} (passed before)")
+            continue
+        }
+        // Taking down goes on after a failure: each thing it removes is one thing less left behind.
+        if step.kind is .Do && !down && verdicts.any({ v => v != .Passed }) { break }
+        // Also one that came while the last step was being stopped.
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            session.interrupted_by = .Some(signal.number())
+            verdicts.push(.Stopped)
+            break
+        }
+        let verdict = settle(mut session, step, down, signals)?
+        verdicts.push(verdict)
+        if verdict == .Stopped { break }
+        // The next checks would ask a stage that isn't ready, and count its answer against the app.
+        let not_ready = verdict == .Late || (step.kind is .Do && verdict != .Passed)
+        if not_ready && !down { break }
+    }
+    let outcome = conclude(verdicts, steps.len())
+    if !down { session.record.write(.Concluded { at: now_text(), outcome })? }
+    outcome
+}

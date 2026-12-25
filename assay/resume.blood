@@ -1,0 +1,139 @@
+namespace assay
+
+/// The record to go on with: for `down` the open one, for `run` the open one of this build. Otherwise a new one.
+fn record_for(plan: Plan, stage: str, places: Places, action: Action, mut redactor: Redactor, signals: std.sys.SignalWatcher) -> Record
+    needs { Machine } fails { Refusal, Interrupted, JournalError, std.sys.IoError, std.Malformed }
+{
+    let records = records_of(places.stage_folder)?
+    let resumed: Option<Record> = .None
+    if !records.is_empty() && !records[records.len() - 1].closed {
+        resumed = .Some(resume(records[records.len() - 1], plan, stage, places, action, mut redactor)?)
+    }
+    if action is .Down && resumed is .Some(open) { return open.clone() }
+
+    let subject = try { subject_of(plan, stage, places, mut redactor, signals)? } catch {
+        // Removing a stage doesn't depend on what was built.
+        Refusal { why } => if action is .Down { "unknown" } else { fail Refusal { why } },
+        _ => ?,
+    }
+    if action is .Run { again: false, .. } { refuse_if_refuted(subject, plan, places)? }
+    let at = now_text()
+    let .Some(open) = resumed else {
+        return open_record(places, at, .Opened {
+            at: at.clone(), app: plan.app.clone(), stage: stage.clone(), subject,
+            plan: plan.path.clone(), disposable: !plan.down.is_empty(), facts: [],
+            // Without any record there may be something nobody wrote down. A closed one says that all is gone.
+            maybe_up: action is .Down && records.is_empty(),
+        })?
+    }
+    if subject == open.subject {
+        if !open.ended.is_empty() && !std.sys.Fs.exists(places.born)? {
+            say("$$ASSAY_SECRETS was emptied by a reboot or a logout since $stage was started, and steps that passed aren't repeated.\nIf a step needs something from it, remove the stage and start again: assay down $stage --plan ${open.plan}\n")
+        }
+        return open.clone()
+    }
+
+    // Another build takes over what the last one left up. `resume` has settled whose plan removes that.
+    let up = open.on_stage != .Nothing
+    let record = open_record(places, at, .Opened {
+        at: at.clone(), app: plan.app.clone(), stage: stage.clone(), subject,
+        plan: open.plan.clone(), disposable: open.disposable, maybe_up: up, facts: if up { open.facts.clone() } else { [] },
+    })?
+    // Only now: a crash in between must not leave a stage that is up without an open record.
+    let replaced = open.clone()
+    replaced.write(.Closed { at: now_text(), why: "another build came: ${record.subject}" })?
+    record
+}
+
+fn open_record(places: Places, at: str, move opened: Event) -> Record needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let folder = std.path.join(places.stage_folder, at.replace(":", "-").replace(".", "-"))
+    // The last record is the one that counts, and their names order them.
+    let earlier = folders_of(places.stage_folder)
+    if !earlier.is_empty() && earlier[earlier.len() - 1] >= folder {
+        fail Refusal { why: "${earlier[earlier.len() - 1]} is a record from the future. If the clock is right now, rename that folder to a time before now, but later than the records beside it." }
+    }
+    private_folder(std.path.join(folder, "logs"))?
+    replace(places.born, "")?
+    Record.open(folder, move opened)?
+}
+
+fn refuse_if_claimed(record: Record, plan: Plan, stage: str, action: Action) needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    // Its facts name the things of another stage, which [[down]] would remove.
+    if record.app != plan.app || record.stage != stage {
+        fail Refusal { why: "${record.folder} is a record of ${record.app} ${record.stage}, not of ${plan.app} $stage. Move it back to where it belongs." }
+    }
+    if record.on_stage == .Nothing { return }
+    if record.taking_down && action is .Run { .. } {
+        fail Refusal { why: "$stage is being taken down. Finish that first: assay down $stage --plan ${record.plan}" }
+    }
+    if plan.down.is_empty() || plan.path == record.plan { return }
+    // Another plan's [[down]] would remove its own things, and the record would then say that all is gone.
+    let owner = try { read_plan(record.plan)? } catch {
+        PlanError { why } => {
+            if std.sys.Fs.exists(record.plan) ?? true { fail Refusal { why: "$stage is up from a plan that can't be read now: $why" } }
+            say("${record.plan}, which $stage is up from, is gone. ${plan.path} takes its place.\n")
+            return
+        }
+    }
+    let theirs = [(step.name.clone(), step.run.clone()) for step in owner.down]
+    let ours = [(step.name.clone(), step.run.clone()) for step in plan.down]
+    if ours == theirs { return }
+    if theirs.is_empty() { fail Refusal { why: "$stage is up from ${record.plan}, which has no [[down]], and that of ${plan.path} wouldn't remove everything.\nAdd the steps that remove $stage there, or take [[down]] out of this plan." } }
+    fail Refusal { why: "$stage is up from ${record.plan}, which removes it in another way than ${plan.path}.\nRemove it with that plan first, or take [[down]] out of this one." }
+}
+
+fn refuse_if_refuted(subject: str, plan: Plan, places: Places) needs { std.sys.Fs } fails { Refusal, JournalError } {
+    let refuted = standing_refutations(places.app_folder, subject, plan.steps)?
+    if refuted.is_empty() { return }
+    fail Refusal {
+        why: "this build was already refuted at ${refuted[0].at} by \"${refuted[0].step}\": ${refuted[0].why}\nBuild $subject can't pass until it changes. If the check itself was wrong, repeat it with --again.",
+    }
+}
+
+fn resume(last: Record, plan: Plan, stage: str, places: Places, action: Action, mut redactor: Redactor) -> Record
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refusal, std.sys.IoError }
+{
+    refuse_if_claimed(last, plan, stage, action)?
+    redactor.public.push(last.subject.clone())
+    let record = last.clone()
+    if record.running is .Some(step) { end_cut_off(mut record, step.clone(), places, redactor)? }
+    // A plan without [[down]] doesn't take over what is up: whoever made it has to remove it.
+    let keeps_plan = plan.down.is_empty() && record.on_stage != .Nothing
+    record.write(.Resumed {
+        at: now_text(),
+        plan: if keeps_plan { record.plan.clone() } else { plan.path.clone() },
+        disposable: if keeps_plan { record.disposable } else { !plan.down.is_empty() },
+    })?
+    record
+}
+
+/// With the facts the step had already written: they may name something it created, which taking the stage
+/// down has to find.
+fn end_cut_off(mut record: Record, step: str, places: Places, redactor: Redactor)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let (facts, problem) = read_facts(places.facts, redactor)
+    // The file is made before a step starts, and is in memory.
+    let loss = if std.sys.Fs.exists(places.facts)? { problem } else { "What it wrote to $$ASSAY_FACTS is gone, because of a reboot or a logout. Something it created may still be there." }
+    say("The last run was cut off during \"$step\". $loss")
+    let log = log_name(record.starts, step)
+    record.write(.Ended { result: Ended { at: now_text(), step: step.clone(), verdict: .Stopped, why: "the run was cut off. $loss", attempts: 1, ms: 0, log, facts } })?
+}
+
+fn subject_of(plan: Plan, stage: str, places: Places, mut redactor: Redactor, signals: std.sys.SignalWatcher) -> str
+    needs { Machine } fails { Refusal, Interrupted, std.sys.IoError, std.Malformed }
+{
+    let _ = try std.sys.Fs.remove(places.subject_log)
+    let transcript = Transcript.new(places.subject_log)
+    transcript.live = false
+    let limit_ns = 120 * SECOND
+    let order = Order { run: plan.subject.clone(), root: plan.root.clone(), env: [("ASSAY_STAGE", stage.clone())], limit_ns, running_file: places.running.clone() }
+    let ending = attempt(order, mut transcript, mut redactor, signals)?
+    if ending is .Interrupted { signal } { fail Interrupted { signal } }
+    let subject = transcript.last_line(0)
+    if judge(ending) != .Passed || subject.is_empty() {
+        fail Refusal { why: "can't tell what is being proved: \"${plan.subject}\" ${ending_text(ending, limit_ns)}: ${redactor.hide(subject)}" }
+    }
+    redactor.public.push(subject.clone())
+    subject
+}

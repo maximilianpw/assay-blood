@@ -1,0 +1,136 @@
+namespace assay
+
+test "only a step that says so refutes the build" {
+    for code in 0..256 {
+        let verdict = judge(.Exited { code: code.to_u8() })
+        assert (verdict == .Refuted) == (code == 199)
+    }
+    assert judge(.Killed { signal: 9 }) == .Broken
+    assert judge(.OverLimit) == .Broken
+}
+
+test "a refuted check stops the next change, and the checks before it still run" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let seen = box.run(r#"
+                [[step]]
+                check = "plan is unchanged"
+                run = "echo 4 to update; exit $ASSAY_REFUTED"
+                [[step]]
+                check = "tenants are apart"
+                run = "echo asked >> asked"
+                [[step]]
+                do = "provision tenants"
+                run = "echo x >> provisioned"
+            "#)?
+            assert seen.status == 1
+            assert seen.said.contains("refuted: 4 to update")
+            assert box.text_of("asked") == "asked\n"
+            assert !box.has("provisioned")?
+        }?
+    }
+}
+
+test "every attempt is a new process, and what never gets ready isn't held against the build" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let seen = box.run(r#"
+                [[step]]
+                check = "cron fired"
+                run = "echo $$ >> pids; echo nothing yet; exit $ASSAY_LATER"
+                wait = "4s"
+                every = "2s"
+                [[step]]
+                check = "tenants are apart"
+                run = "echo 530 instead of 404; exit $ASSAY_REFUTED"
+            "#)?
+            assert seen.status == 4
+            let pids = box.text_of("pids").lines()
+            assert pids.len() == 3
+            assert pids[0] != pids[1] && pids[1] != pids[2]
+            assert box.last_record()?.answers.is_empty()
+        }?
+    }
+}
+
+test "a refuted build is refused on every stage until a check that was wrong passes" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "plan is unchanged"
+                run = "echo x >> asked; echo drift; exit $(cat answer)"
+            "#
+            box.write("answer", "199")?
+            assert box.run(plan)?.status == 1
+            let elsewhere = box.run(plan, stage: "preview-2")?
+            assert elsewhere.refused.contains("already refuted")
+            assert elsewhere.refused.contains("drift")
+            assert box.run(plan)?.refused.contains("already refuted")
+            assert box.text_of("asked") == "x\n"
+            box.write("answer", "0")?
+            assert box.run(plan, stage: "preview-2", again: true)?.status == 0
+            assert box.run(plan, stage: "preview-3")?.status == 0
+            box.write("build", "b2")?
+            assert box.run(plan, stage: "preview-4")?.refused == ""
+        }?
+    }
+}
+
+test "asking again leaves out what was only true before the first change" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "nothing exists"
+                run = "test ! -e created"
+                [[step]]
+                do = "create"
+                run = "touch created"
+                [[step]]
+                check = "answers"
+                run = "echo x >> asked"
+            "#
+            assert box.run(plan)?.status == 0
+            assert box.run(plan, again: true)?.status == 0
+            assert box.text_of("asked") == "x\nx\n"
+        }?
+    }
+}
+
+test "a first change that was refuted can be repeated without asking what came before it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "nothing exists"
+                run = "test ! -e db || exit $ASSAY_REFUTED"
+                [[step]]
+                do = "create"
+                run = "touch db; test -e fixed || exit $ASSAY_REFUTED"
+            "#
+            assert box.run(plan)?.status == 1
+            box.write("fixed", "")?
+            assert box.run(plan, again: true)?.status == 0
+        }?
+    }
+}
+
+test "a refutation from a clock that was ahead can be answered on the same stage" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "answers"
+                run = "test -e fixed || exit $ASSAY_REFUTED"
+            "#
+            assert box.run(plan)?.status == 1
+            let record = box.last_record()?
+            record.write(.Ended { result: Ended { at: "2999-01-01T00:00:00.000Z", step: "answers", verdict: .Refuted, why: "", attempts: 1, ms: 0, log: "", facts: [] } })?
+            record.write(.Closed { at: "2999-01-01T00:00:00.000Z", why: "" })?
+            box.write("fixed", "")?
+            assert box.run(plan, again: true)?.status == 0
+            assert box.run(plan)?.status == 0
+        }?
+    }
+}

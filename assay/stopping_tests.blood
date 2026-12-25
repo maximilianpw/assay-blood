@@ -1,0 +1,171 @@
+namespace assay
+
+test "an interrupted run ends its whole step at once and can go on" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "deploy"
+                run = '''
+                test -e again && exit 0
+                echo NAME=half >> $ASSAY_FACTS
+                sleep 60 &
+                echo $! > child
+                touch again
+                kill -TERM $PPID
+                wait
+                '''
+                [[step]]
+                check = "answers"
+                run = "echo $NAME > name"
+            "#
+            let timer = std.time.Timer.start()
+            assert box.run(plan)?.status == 143
+            assert timer.elapsed_ms() < 4000
+            let child = std.num.parse_u64(box.text_of("child").trim())?
+            // Z: it has ended, and nobody has waited for it yet.
+            let stat = std.sys.Fs.read_text("/proc/$child/stat") ?? ""
+            assert stat == "" || stat.contains(") Z ")
+            assert box.run(plan)?.status == 0
+            assert box.text_of("name") == "half\n"
+        }?
+    }
+}
+
+test "nothing a step started outlives an interruption, whatever process group it is in" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            // `timeout` makes a group of its own, but not as the last command: the shell would then become `timeout`.
+            let seen = box.run(r#"
+                [[step]]
+                do = "deploy"
+                run = '''
+                timeout 60 sh -c 'echo $$ > inner; kill -TERM $1; sleep 50' - $PPID
+                echo timeout has ended
+                '''
+            "#)?
+            assert seen.status == 143
+            let inner = std.num.parse_u64(box.text_of("inner").trim())?
+            assert !std.sys.Fs.exists("/proc/$inner")?
+        }?
+    }
+}
+
+test "what takes over from a process that is being stopped isn't overlooked" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "serve"
+                run = '''
+                set -m
+                sh -c 'trap "(sleep 0.4; echo $ASSAY_STAGE >> finished) & exit" TERM; while :; do sleep 0.05; done' &
+                sleep 0.2
+                '''
+            "#
+            // Overlooking it takes bad luck, so one time proves little.
+            for i in 1..8 {
+                let _ = box.run(plan, stage: "preview-$i")?
+                assert box.text_of("finished").ends_with("preview-$i\n")
+            }
+        }?
+    }
+}
+
+test "a step is on record as running before it does anything" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            assert box.run(r#"
+                [[step]]
+                do = "deploy"
+                run = "cat memory/shop/preview-1/running > noted; echo $$ > session"
+            "#)?.status == 0
+            assert box.text_of("noted") == box.text_of("session")
+            assert !box.has("memory/shop/preview-1/running")?
+        }?
+    }
+}
+
+test "a step that is stopped gets one signal and may print as much as it likes" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let seen = box.run(r#"
+                [[step]]
+                do = "deploy"
+                run = '''
+                trap 'echo x >> terms; seq 1 60000; echo saved > saved; exit 1' TERM
+                kill -TERM $PPID
+                while :; do sleep 0.05; done
+                '''
+            "#)?
+            assert seen.status == 143
+            assert box.text_of("saved") == "saved\n"
+            assert box.text_of("terms") == "x\n"
+        }?
+    }
+}
+
+test "a Ctrl-C while a step is being stopped still stops the run" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            // What stays in the background is stopped when the step ends, and presses Ctrl-C then.
+            let seen = box.run(r#"
+                [[step]]
+                do = "serve"
+                run = '''
+                (trap "kill -INT $PPID; exit" TERM; while :; do sleep 0.1; done) &
+                sleep 0.3
+                '''
+                [[step]]
+                do = "deploy"
+                run = "touch deployed"
+            "#)?
+            assert seen.status == 130
+            assert !box.has("deployed")?
+        }?
+    }
+}
+
+test "a Ctrl-C while the build is being named stops the run" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                do = "deploy"
+                run = "true"
+            "#
+            assert box.run(plan, subject: "kill -INT $$PPID; sleep 5")?.status == 130
+        }?
+    }
+}
+
+test "something left in the background can't hold a step up" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let timer = std.time.Timer.start()
+            let seen = box.run(r#"
+                [[step]]
+                do = "serve"
+                run = "sleep 60 & while sleep 0.01; do echo noise; done & echo up"
+            "#)?
+            assert seen.status == 0
+            assert timer.elapsed_ms() < 5000
+        }?
+    }
+}
+
+test "a step that hangs is ended at its limit" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let timer = std.time.Timer.start()
+            let seen = box.run(r#"
+                [[step]]
+                check = "hangs"
+                run = "echo waiting; sleep 60"
+                limit = "1s"
+            "#)?
+            assert seen.said.contains("took longer than 1.0s: waiting")
+            assert timer.elapsed_ms() < 4000
+        }?
+    }
+}

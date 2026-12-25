@@ -1,0 +1,30 @@
+app = "greeter"
+stages = ["demo", "try-*"]
+subject = "sha256sum < app/worker.sh | cut -c 1-12"
+not_covered = ["many requests at the same time"]
+
+[[step]]
+do = "start the worker"
+run = "sh ops/start.sh"
+
+[[step]]
+check = "it is ready"
+run = '[ -e "$FOLDER/ready" ] || { echo "still starting"; exit $ASSAY_LATER; }'
+wait = "10s"
+every = "1s"
+
+[[step]]
+check = "it greets people by name"
+run = 'sh ops/ask.sh "$(cat $ASSAY_SECRETS/password)" Ada "Hello, Ada!"'
+
+[[step]]
+check = "it refuses a wrong password"
+run = 'sh ops/ask.sh guess Eve "wrong password"'
+
+[[down]]
+do = "remove the folder"
+run = '[ -z "${FOLDER:-}" ] || rm -rf "$FOLDER"'
+
+[[down]]
+check = "nothing is left"
+run = '[ ! -e "${FOLDER:-/nowhere}" ] || { echo "$FOLDER is still there"; exit $ASSAY_REFUTED; }'

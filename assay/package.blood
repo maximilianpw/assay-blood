@@ -1,0 +1,11 @@
+Package {
+    name: "assay"
+    entry: "assay.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Db, .Net, .Random, .Tty, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

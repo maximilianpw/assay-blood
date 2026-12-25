@@ -1,0 +1,252 @@
+namespace assay
+
+/// A shorter value would black out half the log.
+const SHORTEST_SECRET: u64 = 6
+
+struct Secret { file: str, value: str }
+
+struct Shape { name: str, spares_words: bool, find: regex.Matcher }
+
+/// Hides everything that lies in the stage's secrets folder, and a few shapes that are always secret.
+pub struct Redactor {
+    folder: str,
+    /// The app, the stage and the build: credentials files repeat them, and they are no secret.
+    public: Vec<str>,
+    fingerprint: str,
+    /// Only grows. What a step rotated or deleted still stands in its output.
+    secrets: Vec<Secret>,
+    shapes: Vec<Shape>,
+    url_password: regex.Matcher,
+}
+
+/// Digits before a slash, a quote or a comma are a port: `{"api":"http://localhost:80","by":"me@x"}`.
+const URL_PASSWORD: str = r#"[a-z][a-z0-9+.-]*://[^:/@\s]*:([0-9]+|[0-9]*[^0-9@\s/"',][^@\s]*)@"#
+
+/// `DB_PASSWORD=` or `"apiKey": `, up to where the value begins.
+const SECRET_NAME: str = r#"(?i)(?:password|passwd|secret|token|api_?key|connection_?string)["']?\s*[:=]\s*"#
+const IN_DOUBLE_QUOTES: str = r#""((?:[^"\\\r\n]|\\.)+)""#
+const IN_SINGLE_QUOTES: str = r#"'((?:[^'\\\r\n]|\\.)+)'"#
+const UP_TO_A_SPACE: str = r#"["']?([^\s"',]{6,})"#
+
+/// Name, whether it spares words, and a pattern whose group 1 is hidden. A plain word or a variable's name is
+/// spared where it is usually what explains the failure, as in `missing secret: STRIPE_WEBHOOK_KEY`.
+///
+/// The order matters, because a value that an earlier shape has begun to hide is left alone. With
+/// `UP_TO_A_SPACE` before the quotes, `password="k9$2vQ horse"` would become `password="<secret> horse"`.
+const SHAPES: [(str, bool, str); 8] = [
+    ("password", false, URL_PASSWORD),
+    ("code", false, r#"[?&]code=([^&\s"'#]+)"#),
+    ("authorization", true, r#"(?i)\bauthorization["']?\s*[:=]\s*["']?((?:basic|bearer|digest|token|apikey)\s+[^\r\n"']+|[^\s"']+)"#),
+    ("token", true, r#"(?i)\bbearer\s+([a-z0-9._~+/=-]{6,})"#),
+    ("cookie", false, r#"(?i)\b(?:set-)?cookie["']?\s*:\s*["']?([^\s=;"']+=[^\r\n"']+)"#),
+    ("secret", true, "$SECRET_NAME$IN_DOUBLE_QUOTES"),
+    ("secret", true, "$SECRET_NAME$IN_SINGLE_QUOTES"),
+    ("secret", true, "$SECRET_NAME$UP_TO_A_SPACE"),
+]
+
+pub fn Redactor.open(folder: str, public: Vec<str>) -> Redactor needs { std.sys.Fs } fails { regex.Refused, std.sys.IoError } {
+    let shapes: Vec<Shape> = []
+    for (name, spares_words, pattern) in SHAPES {
+        shapes.push(Shape { name: name.clone(), spares_words, find: compile_pattern(pattern)? })
+    }
+    let redactor = Redactor { folder: folder.clone(), public: public.clone(), fingerprint: "", secrets: [], shapes, url_password: compile_pattern(URL_PASSWORD)? }
+    let _ = redactor.refresh()?
+    redactor
+}
+
+fn compile_pattern(pattern: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile(pattern, regex.CompileOptions {})? }
+
+/// Reads the folder again if something in it changed, and answers whether it did.
+pub fn Redactor.refresh(mut r: Redactor) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    files_in(r.folder, "", mut files)?
+    let fingerprint = ""
+    for file in files {
+        let stat = std.sys.Fs.stat(std.path.join(r.folder, file)) ?? continue
+        fingerprint.push("$file/${stat.len}/${stat.modified.ns}/${stat.inode}\n")
+    }
+    if fingerprint == r.fingerprint { return false }
+    for file in files {
+        let bytes = std.sys.Fs.read(std.path.join(r.folder, file)) ?? continue
+        r.learn_file(file, std.text.from_utf8_lossy(bytes))
+    }
+    // The longest first, so a secret that contains another one goes as a whole.
+    r.secrets.sort_by({ (a: Secret, b: Secret) -> Ordering => b.value.len().cmp(a.value.len()) })
+    r.fingerprint = fingerprint
+    true
+}
+
+/// A folder that vanishes while a step cleans up is empty; one that can't be read is an error, because
+/// its values would go unhidden. Pipes and sockets are left alone: opening one would block or steal from it.
+fn files_in(folder: str, below: str, mut into: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(std.path.join(folder, below))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    for entry in entries {
+        let name = std.path.join(below, entry.name)
+        if entry.kind is .Dir { files_in(folder, name, mut into)? } else if !(entry.kind is .Other) { into.push(name) }
+    }
+}
+
+fn Redactor.learn_file(mut r: Redactor, file: str, text: str) {
+    if r.learn_json(file, text) { return }
+    for line in text.lines() {
+        if !r.learn_json(file, line) { r.learn_line(file, line) }
+    }
+}
+
+/// Learns every text in `text`, if that is JSON. A bare number isn't taken for JSON, because it may be a PIN.
+fn Redactor.learn_json(mut r: Redactor, file: str, text: str) -> bool {
+    let json = std.json.Value.parse(text) ?? return false
+    if json is .Null | .Bool { .. } | .Number { .. } { return false }
+    r.learn_texts(file, json)
+    true
+}
+
+fn Redactor.learn_texts(mut r: Redactor, file: str, json: std.json.Value) {
+    match json {
+        .Str { value } => r.learn(file, value),
+        .List { items } => for item in items.view_of() { r.learn_texts(file, item) },
+        .Object { values, .. } => for value in values.view_of() { r.learn_texts(file, value) },
+        .Null | .Bool { .. } | .Number { .. } => (),
+    }
+}
+
+/// The line, what follows its first `=` and its first `:` with and without a comment, and what it quotes.
+fn Redactor.learn_line(mut r: Redactor, file: str, line: str) {
+    r.learn(file, line)
+    let item = line.trim()
+    if item.starts_with("- ") { r.learn_line(file, item[2..item.len()]) }
+    for sign in ["=", ":"] {
+        let pair = line.split_once(sign) ?? continue
+        r.learn(file, pair.after)
+        r.learn(file, pair.after.split("#")[0])
+    }
+    for quote in ["\"", "'"] {
+        // The odd pieces are the quoted ones. The last may lack its closing quote, in a file that was cut off.
+        let pieces = line.split(quote)
+        for i in 0..pieces.len() {
+            let is_key = i + 1 < pieces.len() && pieces[i + 1].trim().starts_with(":")
+            if i % 2 == 1 && !is_key { r.learn(file, pieces[i]) }
+        }
+    }
+}
+
+fn Redactor.learn(mut r: Redactor, file: str, text: str) {
+    let value = text.trim()
+    if value.len() < SHORTEST_SECRET || r.secrets.any({ secret => secret.value == value }) { return }
+    let _ = r.learn_json(file, value)
+    for spelling in spellings_of(value) { r.secrets.push(Secret { file: file.clone(), value: spelling.clone() }) }
+    if value.contains("\n") { for line in value.lines() { r.learn(file, line) } }
+    // `KEY="-----BEGIN…\nMII…"` in a .env file: the program that reads it prints real line breaks.
+    if value.contains("\\") { let _ = r.learn_json(file, "\"$value\"") }
+    for span in first_groups(r.url_password, value) {
+        let password = value[span.lo..span.hi].clone()
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, password)
+        r.learn(file, password)
+        r.learn(file, decoded)
+    }
+}
+
+/// How programs print `value`: as it is, in JSON, in JSON that is safe inside HTML, and percent-encoded.
+fn spellings_of(value: str) -> Vec<str> {
+    let quoted = std.json.encode(value)
+    let in_json = quoted[1..quoted.len() - 1].clone()
+    let in_html = in_json.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    let spellings: Vec<str> = [value.clone(), in_json, in_html]
+    // Encoders differ in what they leave alone: RFC 3986, `encodeURIComponent`, those that keep paths, HTML forms.
+    for kept in ["-_.~", "-_.~!'()*", "-_.~/", "-_.*"] {
+        let encoded = percent_encoded(value, kept)
+        spellings.push(encoded.replace("%20", "+"))
+        spellings.push(encoded)
+    }
+    spellings
+}
+
+fn percent_encoded(value: str, kept: str) -> str {
+    let out = ""
+    let kept_bytes = std.bytes.ByteSet.of(kept)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 128 && (std.text.is_ascii_alnum(b) || kept_bytes.contains(b)) { out.push_byte(b) } else {
+            out.push("%")
+            out.push_hex_u64_upper(b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+pub fn Redactor.hide(r: Redactor, text: str) -> str {
+    let clean = text.clone()
+    for secret in r.secrets {
+        if r.finds(secret, clean) { clean = clean.replace(secret.value, "<${secret.file}>") }
+    }
+    for shape in r.shapes { clean = shape.hide(clean) }
+    clean
+}
+
+/// The file in the secrets folder that `text` holds a value of.
+pub fn Redactor.source_of(r: Redactor, text: str) -> Option<str> {
+    for secret in r.secrets { if r.finds(secret, text) { return .Some(secret.file.clone()) } }
+    .None
+}
+
+/// `public` is asked here and not in `learn`, because the build becomes known after the folder was read.
+fn Redactor.finds(r: Redactor, secret: Secret, text: str) -> bool { text.contains(secret.value) && !r.is_public(secret.value) }
+
+/// Also in quotes or behind a name, as in `APP_STAGE="preview-1"`.
+fn Redactor.is_public(r: Redactor, value: str) -> bool {
+    let sign = if value.contains("=") { "=" } else { ":" }
+    let after_name = if (try value.split_once(sign)) is .Ok(pair) { pair.after.clone() } else { value.clone() }
+    r.public.contains(value) || r.public.contains(after_name.replace("\"", "").replace("'", "").trim())
+}
+
+fn first_groups(find: regex.Matcher, text: str) -> Vec<regex.Span> {
+    let spans: Vec<regex.Span> = []
+    for found in find.captures_all(text) { if found.get(1) is .Some(span) { spans.push(span) } }
+    spans
+}
+
+fn Shape.hide(shape: Shape, text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for span in first_groups(shape.find, text) {
+        let value = text[span.lo..span.hi]
+        // `<` begins the name of a secret that was hidden already.
+        if value.starts_with("<") || (shape.spares_words && is_word(value)) { continue }
+        out.push(text[from..span.lo])
+        out.push("<${shape.name}>")
+        from = span.hi
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// `expired`, `STRIPE_WEBHOOK_KEY`, `Unauthorized` or `ResourceNotFoundException`, with or without a full stop.
+fn is_word(value: str) -> bool {
+    let end = value.rskip_bytes(value.len(), { b => b == '.' || b == ',' || b == ':' || b == ';' || b == '!' })
+    let word = value[0..end].clone()
+    is_small_word(word) || is_variable_name(word) || is_error_name(word)
+}
+
+fn is_small_word(word: str) -> bool {
+    word.len() <= 16 && word.skip_bytes(0, { b => std.text.is_ascii_lower(b) }) == word.len()
+}
+
+fn is_variable_name(word: str) -> bool {
+    word.contains("_") && word.skip_bytes(0, { b => std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_' }) == word.len()
+}
+
+/// Every capital starts a part of at least three letters, unlike in a token such as `aBcDeFgHiJkL`.
+fn is_error_name(word: str) -> bool {
+    let start = word.skip_bytes(0, { b => std.text.is_ascii_lower(b) })
+    if start == word.len() || word.len() > 40 { return false }
+    while start < word.len() {
+        let end = word.skip_bytes(start + 1, { b => std.text.is_ascii_lower(b) })
+        if !std.text.is_ascii_upper(word.byte(start)) || end - start < 3 { return false }
+        start = end
+    }
+    true
+}

@@ -1,0 +1,61 @@
+namespace assay
+
+test "the commands in a report work, and a removed stage isn't called up" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let plan = r#"
+                [[step]]
+                check = "apart"
+                run = "test -e fixed || exit $ASSAY_REFUTED"
+                [[step]]
+                do = "create"
+                run = "test -e ready"
+                [[down]]
+                do = "destroy"
+                run = "true"
+            "#
+            assert box.run(plan)?.status == 1
+            box.write("fixed", "")?
+            assert box.run(plan, stage: "preview-2", again: true)?.said.contains("Go on: assay run preview-2 --plan")
+            box.write("ready", "")?
+            assert box.run(plan, stage: "preview-2")?.status == 0
+            let report = box.last_record("preview-2")?.text_of("report.txt")?
+            assert report.contains("proved")
+            assert !report.contains("Still up")
+        }?
+    }
+}
+
+test "a proved stage that was kept is only offered for removal" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let seen = box.run(r#"
+                [[step]]
+                do = "create"
+                run = "true"
+                [[down]]
+                do = "destroy"
+                run = "true"
+            "#, keep: true)?
+            assert seen.said.contains("Remove it: assay down preview-1")
+            assert !seen.said.contains("Go on")
+        }?
+    }
+}
+
+test "a silent step has a log" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        in_sandbox { box =>
+            let seen = box.run(r#"
+                [[step]]
+                do = "create"
+                run = "true"
+                [[step]]
+                check = "answers"
+                run = "false"
+            "#)?
+            assert seen.status == 3
+            assert box.last_record()?.text_of("logs/002-answers.log")? == ""
+        }?
+    }
+}

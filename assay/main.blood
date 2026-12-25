@@ -1,0 +1,73 @@
+namespace assay
+
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "assay", about: "Proves that a build works on a real stage, and remembers how far it got")
+enum Args {
+    @cli.Command(help: "Go on from the first step that hasn't passed; a proved stage is then removed")
+    Run {
+        @cli.Command(value_name: "FILE", help: "The plan")
+        plan: str = "assay.toml",
+        @cli.Command(help: "Leave a proved stage up")
+        keep: bool = false,
+        @cli.Command(help: "Ask again what is already known: repeat checks that passed, and accept a build that was refuted")
+        again: bool = false,
+        @cli.Command(positional: true, value_name: "STAGE")
+        stage: str,
+    },
+    @cli.Command(help: "Remove a stage and its credentials")
+    Down {
+        @cli.Command(value_name: "FILE", help: "The plan")
+        plan: str = "assay.toml",
+        @cli.Command(positional: true, value_name: "STAGE")
+        stage: str,
+    },
+    @cli.Command(help: "List every stage, and which ones are still up")
+    Status,
+}
+
+const REFUSED: u8 = 2
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        // Otherwise `| tee log` and Ctrl-C would end assay before it has recorded anything.
+        std.sys.Process.ignore_sigpipe()
+        cli.run_as("assay", "0.2.0") { args => answer(args) }
+    }
+}
+
+fn answer(args: Args) -> u8 needs { Machine } {
+    try {
+        match args {
+            .Run { plan, keep, again, stage } => act(roots()?, read_plan(plan)?, stage, .Run { keep, again })?,
+            .Down { plan, stage } => act(roots()?, read_plan(plan)?, stage, .Down)?,
+            .Status => list_stages()?,
+        }
+    } catch {
+        PlanError { why } | Refusal { why } | JournalError { why } => refuse(why),
+        Interrupted { signal } => 128 + signal.to_u8(),
+        std.sys.IoError { path, kind } => refuse("$path: ${kind.message()}"),
+        std.Malformed { .. } => refuse("something that has to be text isn't UTF-8"),
+        regex.Refused { why, .. } => refuse("a redaction pattern doesn't compile: $why"),
+    }
+}
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("assay: $why")
+    REFUSED
+}
+
+fn list_stages() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+    let status: u8 = 0
+    for app_folder in subfolders(state_root()?) {
+        for stage_folder in subfolders(app_folder) {
+            let records = try { records_of(stage_folder)? } catch {
+                JournalError { why } => { status = refuse(why); continue }
+            }
+            if records.is_empty() { continue }
+            let last = records[records.len() - 1]
+            let up = if last.left_up() { "STILL UP" } else if last.closed { "removed" } else if last.disposable { "not up" } else { "stays" }
+            say("${padded("${last.app} ${last.stage}", 36)} ${padded(up, 9)} ${last.outcome.words()}, build ${last.subject}, opened ${last.opened_at}")
+        }
+    }
+    status
+}

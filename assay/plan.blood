@@ -1,0 +1,176 @@
+namespace assay
+
+@derive(Copy, Eq, Show)
+pub enum StepKind {
+    /// Changes the stage. Runs only when everything before it passed, and never again once it passed.
+    Do,
+    /// Asks the stage something. The other checks still run when one fails.
+    Check,
+}
+
+pub struct Step {
+    name: str,
+    kind: StepKind,
+    run: str,
+    wait_ns: u64,
+    every_ns: u64,
+    limit_ns: u64,
+}
+
+pub struct Plan {
+    path: str,
+    app: str,
+    stages: Vec<str>,
+    root: str,
+    subject: str,
+    not_covered: Vec<str>,
+    steps: Vec<Step>,
+    down: Vec<Step>,
+}
+
+@derive(Eq, Show)
+pub struct PlanError {
+    why: str,
+}
+
+const SECOND: u64 = 1_000_000_000
+
+pub fn Plan.allows(plan: Plan, stage: str) -> bool {
+    if !is_plain_name(stage) { return false }
+    for allowed in plan.stages {
+        if allowed == stage { return true }
+        // The star stands for at least one character.
+        if allowed.ends_with("*") && stage.len() >= allowed.len() && stage.starts_with(allowed[0..allowed.len() - 1]) { return true }
+    }
+    false
+}
+
+/// Stage and app names become folder names, so they can't hold a slash, a dot or a leading dash.
+fn is_plain_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+pub fn read_plan(path: str) -> Plan needs { std.sys.Fs } fails { PlanError } {
+    let full = std.sys.Fs.resolve(path) ?? path.clone()
+    let text = try { std.sys.Fs.read_text(full)? } catch {
+        std.sys.IoError { kind, .. } => fail PlanError { why: "$path: ${kind.message()}" },
+        std.Malformed { .. } => fail PlanError { why: "$path is not UTF-8" },
+    }
+    parse_plan(text, full)?
+}
+
+pub fn parse_plan(text: str, path: str) -> Plan fails { PlanError } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail PlanError { why: "$path:$line:$col: $msg" },
+    }
+    only_keys(doc, "the plan", ["app", "stages", "root", "subject", "not_covered", "step", "down"])?
+    let app = required(doc, "the plan", "app")?
+    if !is_plain_name(app) { fail PlanError { why: "app = \"$app\": use small letters, digits and dashes" } }
+    let stages = texts(doc, "stages")?
+    if stages.is_empty() { fail PlanError { why: "stages is empty: list the stages this plan may touch, such as \"preview-*\"" } }
+    let folder = std.path.parent(path) ?? "."
+    let plan = Plan {
+        path: path.clone(),
+        app,
+        stages,
+        root: std.path.normalize(std.path.join(folder, root_of(doc)?)),
+        subject: required(doc, "the plan", "subject")?,
+        not_covered: texts(doc, "not_covered")?,
+        steps: steps_of(doc, "step")?,
+        down: steps_of(doc, "down")?,
+    }
+    if plan.steps.is_empty() { fail PlanError { why: "the plan has no [[step]]" } }
+    let names: Set<str> = Set.new()
+    for step in plan.steps { if !names.insert(step.name.clone()) { fail twice(step.name) } }
+    for step in plan.down { if !names.insert(step.name.clone()) { fail twice(step.name) } }
+    plan
+}
+
+fn twice(name: str) -> PlanError { PlanError { why: "two steps are called \"$name\"; results are kept by name" } }
+
+fn root_of(doc: toml.Value) -> str fails { PlanError } {
+    match doc.get("root") {
+        .None => ".",
+        .Some(.Str { v: folder }) => folder.clone(),
+        .Some(_) => fail PlanError { why: "root must be a folder, such as \"..\"" },
+    }
+}
+
+fn steps_of(doc: toml.Value, key: str) -> Vec<Step> fails { PlanError } {
+    match doc.get(key) {
+        .None => [],
+        .Some(.Array { items }) => [step_of(item, key)? for item in items],
+        .Some(_) => fail PlanError { why: "write [[$key]], not [$key]" },
+    }
+}
+
+fn step_of(table: toml.Value, key: str) -> Step fails { PlanError } {
+    let (name, kind) = match (table.get_str("do"), table.get_str("check")) {
+        (.Some(name), .None) => (name.clone(), StepKind.Do),
+        (.None, .Some(name)) => (name.clone(), StepKind.Check),
+        _ => fail PlanError { why: "each [[$key]] needs either do = \"…\" or check = \"…\"" },
+    }
+    if name.trim().is_empty() { fail PlanError { why: "a [[$key]] has an empty name" } }
+    let place = "step \"$name\""
+    only_keys(table, place, ["do", "check", "run", "wait", "every", "limit"])?
+    let every_ns = duration(table, place, "every", 5 * SECOND)?
+    if every_ns == 0 { fail PlanError { why: "$place: every can't be 0s" } }
+    Step {
+        name,
+        kind,
+        run: required(table, place, "run")?,
+        wait_ns: duration(table, place, "wait", 0)?,
+        every_ns,
+        limit_ns: duration(table, place, "limit", 20 * 60 * SECOND)?,
+    }
+}
+
+fn required(table: toml.Value, place: str, key: str) -> str fails { PlanError } {
+    let text = table.get_str(key) ?? ""
+    if text.trim().is_empty() { fail PlanError { why: "$place needs $key = \"…\"" } }
+    text
+}
+
+fn texts(table: toml.Value, key: str) -> Vec<str> fails { PlanError } {
+    let found: Vec<str> = []
+    let .Some(value) = table.get(key) else { return found }
+    let toml.Value.Array { items } = value else { fail PlanError { why: "$key must be a list of texts" } }
+    for item in items {
+        let toml.Value.Str { v } = item else { fail PlanError { why: "$key must be a list of texts" } }
+        found.push(v.clone())
+    }
+    found
+}
+
+fn only_keys(table: toml.Value, place: str, known: Vec<str>) fails { PlanError } {
+    let toml.Value.Table { entries } = table else { fail PlanError { why: "$place must be a table" } }
+    for entry in entries {
+        if !known.contains(entry.key) { fail PlanError { why: "$place has an unknown key \"${entry.key}\"" } }
+    }
+}
+
+fn duration(table: toml.Value, place: str, key: str, otherwise: u64) -> u64 fails { PlanError } {
+    match table.get(key) {
+        .None => otherwise,
+        .Some(.Str { v: text }) => parse_duration(text) ?? fail PlanError { why: "$place: $key = \"$text\" is not a time like \"90s\", \"30m\" or \"2h\"" },
+        .Some(_) => fail PlanError { why: "$place: write $key as \"90s\", \"30m\" or \"2h\"" },
+    }
+}
+
+fn parse_duration(text: str) -> Option<u64> {
+    if text.len() < 2 || !text.is_char_boundary(text.len() - 1) { return .None }
+    let unit: u64 = match text[text.len() - 1..text.len()] {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return .None,
+    }
+    let count = std.num.parse_u64(text[0..text.len() - 1]) ?? return .None
+    // Even as hours, this many still fit in nanoseconds.
+    if count > 3_600_000 { return .None }
+    .Some(count * unit * SECOND)
+}
