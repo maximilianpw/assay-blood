@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 test "an interrupted run ends its whole step at once and can go on" {
     provide { std.sys.Host, std.sys.ProcSys } {
@@ -8,7 +8,7 @@ test "an interrupted run ends its whole step at once and can go on" {
                 do = "deploy"
                 run = '''
                 test -e again && exit 0
-                echo NAME=half >> $ASSAY_FACTS
+                echo NAME=half >> $SHAKEDOWN_FACTS
                 sleep 60 &
                 echo $! > child
                 touch again
@@ -59,7 +59,7 @@ test "what takes over from a process that is being stopped isn't overlooked" {
                 do = "serve"
                 run = '''
                 set -m
-                sh -c 'trap "(sleep 0.4; echo $ASSAY_STAGE >> finished) & exit" TERM; while :; do sleep 0.05; done' &
+                sh -c 'trap "(sleep 0.4; echo $SHAKEDOWN_STAGE >> finished) & exit" TERM; while :; do sleep 0.05; done' &
                 sleep 0.2
                 '''
             "#

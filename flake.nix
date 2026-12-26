@@ -20,17 +20,17 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       blood = pkgs.callPackage blood-recipe.outPath { };
-      assay = pkgs.callPackage ./nix/package.nix { inherit blood; };
+      shakedown = pkgs.callPackage ./nix/package.nix { inherit blood; };
     in
     {
       packages.${system} = {
-        default = assay;
-        inherit assay;
+        default = shakedown;
+        inherit shakedown;
       };
 
       devShells.${system}.default = pkgs.mkShell { packages = [ blood ]; };
 
       # Building it runs the tests, the crash test and the example.
-      checks.${system}.assay = assay;
+      checks.${system}.shakedown = shakedown;
     };
 }

@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 @derive(std.Json, Eq, Show)
 pub struct Fact {

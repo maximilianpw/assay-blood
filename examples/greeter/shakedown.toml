@@ -9,13 +9,13 @@ run = "sh ops/start.sh"
 
 [[step]]
 check = "it is ready"
-run = '[ -e "$FOLDER/ready" ] || { echo "still starting"; exit $ASSAY_LATER; }'
+run = '[ -e "$FOLDER/ready" ] || { echo "still starting"; exit $SHAKEDOWN_LATER; }'
 wait = "10s"
 every = "1s"
 
 [[step]]
 check = "it greets people by name"
-run = 'sh ops/ask.sh "$(cat $ASSAY_SECRETS/password)" Ada "Hello, Ada!"'
+run = 'sh ops/ask.sh "$(cat $SHAKEDOWN_SECRETS/password)" Ada "Hello, Ada!"'
 
 [[step]]
 check = "it refuses a wrong password"
@@ -27,4 +27,4 @@ run = '[ -z "${FOLDER:-}" ] || rm -rf "$FOLDER"'
 
 [[down]]
 check = "nothing is left"
-run = '[ ! -e "${FOLDER:-/nowhere}" ] || { echo "$FOLDER is still there"; exit $ASSAY_REFUTED; }'
+run = '[ ! -e "${FOLDER:-/nowhere}" ] || { echo "$FOLDER is still there"; exit $SHAKEDOWN_REFUTED; }'

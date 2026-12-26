@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 fn settle(mut session: Session, step: Step, down: bool, signals: std.sys.SignalWatcher) -> Verdict
     needs { Machine } fails { std.sys.IoError, std.Malformed }
@@ -64,7 +64,7 @@ fn verdict_on(step: Step, ending: Ending, said: str, problem: str, record: Recor
         return (.Broken, if said.is_empty() { how } else { "$how: $said" })
     }
     if verdict == .Refuted && record.on_stage == .Leftovers && !record.taking_down {
-        let advice = if record.disposable { "Remove that first: assay down ${record.stage} --plan ${record.plan}" } else { "Ask this after the step that deploys, or accept what the last build left" }
+        let advice = if record.disposable { "Remove that first: shakedown down ${record.stage} --plan ${record.plan}" } else { "Ask this after the step that deploys, or accept what the last build left" }
         return (.Broken, "$said (another build is still on ${record.stage}, so this says nothing about ${record.subject}. $advice)")
     }
     (verdict, said.clone())
@@ -72,12 +72,12 @@ fn verdict_on(step: Step, ending: Ending, said: str, problem: str, record: Recor
 
 fn step_env(session: Session) -> Vec<(str, str)> {
     let env: Vec<(str, str)> = [(fact.name.clone(), fact.value.clone()) for fact in session.record.facts]
-    env.push(("ASSAY_STAGE", session.record.stage.clone()))
-    env.push(("ASSAY_SUBJECT", session.record.subject.clone()))
-    env.push(("ASSAY_FACTS", session.places.facts.clone()))
-    env.push(("ASSAY_SECRETS", session.places.secrets.clone()))
-    env.push(("ASSAY_REFUTED", "$REFUTED"))
-    env.push(("ASSAY_LATER", "$LATER"))
+    env.push(("SHAKEDOWN_STAGE", session.record.stage.clone()))
+    env.push(("SHAKEDOWN_SUBJECT", session.record.subject.clone()))
+    env.push(("SHAKEDOWN_FACTS", session.places.facts.clone()))
+    env.push(("SHAKEDOWN_SECRETS", session.places.secrets.clone()))
+    env.push(("SHAKEDOWN_REFUTED", "$REFUTED"))
+    env.push(("SHAKEDOWN_LATER", "$LATER"))
     env
 }
 
@@ -89,7 +89,7 @@ fn read_facts(path: str, redactor: Redactor) -> (Vec<Fact>, str) needs { std.sys
     for i in 0..lines.len() {
         if lines[i].trim().is_empty() { continue }
         try { facts.push(fact_of(lines[i], redactor)?) } catch {
-            BadFact { why } => if problem.is_empty() { problem = "line ${i + 1} of $$ASSAY_FACTS $why" },
+            BadFact { why } => if problem.is_empty() { problem = "line ${i + 1} of $$SHAKEDOWN_FACTS $why" },
         }
     }
     (facts, problem)
@@ -103,19 +103,19 @@ const LONGEST_FACT: u64 = 100_000
 /// Facts go into the journal and into the next steps' environment. A complaint never quotes the line,
 /// which may be a secret.
 fn fact_of(line: str, redactor: Redactor) -> Fact needs { std.sys.Env } fails { BadFact } {
-    if redactor.source_of(line) is .Some(file) { fail BadFact { why: "holds a secret: part of it is also in $file in $$ASSAY_SECRETS, where only the credential itself belongs" } }
-    if redactor.hide(line) != line { fail BadFact { why: "holds a secret; write it to a file in $$ASSAY_SECRETS" } }
+    if redactor.source_of(line) is .Some(file) { fail BadFact { why: "holds a secret: part of it is also in $file in $$SHAKEDOWN_SECRETS, where only the credential itself belongs" } }
+    if redactor.hide(line) != line { fail BadFact { why: "holds a secret; write it to a file in $$SHAKEDOWN_SECRETS" } }
     let sign = line.find("=") ?? 0
     if sign == 0 { fail BadFact { why: "isn't NAME=value" } }
     let name = line[0..sign].clone()
-    if !is_fact_name(name) { fail BadFact { why: "has a name that can't be used: take A-Z, 0-9 and _, and not ASSAY_" } }
+    if !is_fact_name(name) { fail BadFact { why: "has a name that can't be used: take A-Z, 0-9 and _, and not SHAKEDOWN_" } }
     if std.sys.Env.var(name) is .Some(_) { fail BadFact { why: "would replace a variable that already exists" } }
     if line.len() > LONGEST_FACT || line.contains("\0") { fail BadFact { why: "can't be a variable; write it to a file" } }
     Fact { name, value: line[sign + 1..line.len()].clone() }
 }
 
 fn is_fact_name(name: str) -> bool {
-    if name.is_empty() || name.starts_with("ASSAY_") || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
+    if name.is_empty() || name.starts_with("SHAKEDOWN_") || (name.byte(0) >= '0' && name.byte(0) <= '9') { return false }
     for c in name.chars() {
         if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
     }

@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 test "only a step that says so refutes the build" {
     for code in 0..256 {
@@ -15,7 +15,7 @@ test "a refuted check stops the next change, and the checks before it still run"
             let seen = box.run(r#"
                 [[step]]
                 check = "plan is unchanged"
-                run = "echo 4 to update; exit $ASSAY_REFUTED"
+                run = "echo 4 to update; exit $SHAKEDOWN_REFUTED"
                 [[step]]
                 check = "tenants are apart"
                 run = "echo asked >> asked"
@@ -37,12 +37,12 @@ test "every attempt is a new process, and what never gets ready isn't held again
             let seen = box.run(r#"
                 [[step]]
                 check = "cron fired"
-                run = "echo $$ >> pids; echo nothing yet; exit $ASSAY_LATER"
+                run = "echo $$ >> pids; echo nothing yet; exit $SHAKEDOWN_LATER"
                 wait = "4s"
                 every = "2s"
                 [[step]]
                 check = "tenants are apart"
-                run = "echo 530 instead of 404; exit $ASSAY_REFUTED"
+                run = "echo 530 instead of 404; exit $SHAKEDOWN_REFUTED"
             "#)?
             assert seen.status == 4
             let pids = box.text_of("pids").lines()
@@ -104,10 +104,10 @@ test "a first change that was refuted can be repeated without asking what came b
             let plan = r#"
                 [[step]]
                 check = "nothing exists"
-                run = "test ! -e db || exit $ASSAY_REFUTED"
+                run = "test ! -e db || exit $SHAKEDOWN_REFUTED"
                 [[step]]
                 do = "create"
-                run = "touch db; test -e fixed || exit $ASSAY_REFUTED"
+                run = "touch db; test -e fixed || exit $SHAKEDOWN_REFUTED"
             "#
             assert box.run(plan)?.status == 1
             box.write("fixed", "")?
@@ -122,7 +122,7 @@ test "a refutation from a clock that was ahead can be answered on the same stage
             let plan = r#"
                 [[step]]
                 check = "answers"
-                run = "test -e fixed || exit $ASSAY_REFUTED"
+                run = "test -e fixed || exit $SHAKEDOWN_REFUTED"
             "#
             assert box.run(plan)?.status == 1
             let record = box.last_record()?

@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 /// Leaves the record as a run does that is killed in the middle of a `do`.
 fn Sandbox.die_during(box: Sandbox, step: str) needs { std.sys.Fs } fails { JournalError, std.sys.IoError } {
@@ -12,7 +12,7 @@ test "a run goes on at the step that broke and repeats nothing that passed" {
             let plan = r#"
                 [[step]]
                 do = "create"
-                run = "echo x >> created; echo DB=db-7 >> $ASSAY_FACTS"
+                run = "echo x >> created; echo DB=db-7 >> $SHAKEDOWN_FACTS"
                 [[step]]
                 do = "bootstrap"
                 run = "test -e fixed || { echo role does not exist; exit 2; }; echo $DB > used"
@@ -124,10 +124,10 @@ test "a reboot is mentioned when it matters" {
             let plan = r#"
                 [[step]]
                 do = "create"
-                run = "echo credential-1 > $ASSAY_SECRETS/db"
+                run = "echo credential-1 > $SHAKEDOWN_SECRETS/db"
                 [[step]]
                 check = "answers"
-                run = "test -e $ASSAY_SECRETS/db && false"
+                run = "test -e $SHAKEDOWN_SECRETS/db && false"
             "#
             let first = box.run(plan)?
             assert first.status == 3

@@ -1,6 +1,6 @@
 Package {
-    name: "assay"
-    entry: "assay.main"
+    name: "shakedown"
+    entry: "shakedown.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     test_caps: [.Db, .Net, .Random, .Tty, .Scheduler]
     ffi: Ffi {}

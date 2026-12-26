@@ -9,8 +9,8 @@ for _ in $(seq 50); do
   [ -e "$FOLDER/out/$request" ] && break
   sleep 0.1
 done
-[ -e "$FOLDER/out/$request" ] || { echo "no answer in 5s"; exit "$ASSAY_REFUTED"; }
+[ -e "$FOLDER/out/$request" ] || { echo "no answer in 5s"; exit "$SHAKEDOWN_REFUTED"; }
 
 answer=$(cat "$FOLDER/out/$request")
 echo "asked as $2, got: $answer"
-[ "$answer" = "$3" ] || exit "$ASSAY_REFUTED"
+[ "$answer" = "$3" ] || exit "$SHAKEDOWN_REFUTED"

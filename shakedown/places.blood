@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 /// Where records go, and where what must not reach a disk goes.
 pub struct Roots {
@@ -21,13 +21,13 @@ struct Places {
 pub fn roots() -> Roots needs { std.sys.Env } fails { Refusal } {
     let memory = std.sys.Env.var("XDG_RUNTIME_DIR") ?? fail Refusal { why: "XDG_RUNTIME_DIR isn't set. A stage's credentials are kept there, in memory and for you alone." }
     if !memory.starts_with("/") { fail Refusal { why: "XDG_RUNTIME_DIR has to be an absolute path, not \"$memory\"" } }
-    Roots { state: state_root()?, memory: std.path.join(memory, "assay") }
+    Roots { state: state_root()?, memory: std.path.join(memory, "shakedown") }
 }
 
 pub fn state_root() -> str needs { std.sys.Env } fails { Refusal } {
-    if std.sys.Env.var("ASSAY_STATE") is .Some(root) { return root.clone() }
+    if std.sys.Env.var("SHAKEDOWN_STATE") is .Some(root) { return root.clone() }
     let home = std.sys.Env.var("HOME") ?? fail Refusal { why: "HOME isn't set" }
-    std.path.join(home, ".local/state/assay")
+    std.path.join(home, ".local/state/shakedown")
 }
 
 fn places_of(roots: Roots, app: str, stage: str) -> Places needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -48,7 +48,7 @@ fn places_of(roots: Roots, app: str, stage: str) -> Places needs { std.sys.Fs } 
     places
 }
 
-/// Nothing, when another assay holds the lock.
+/// Nothing, when another shakedown holds the lock.
 fn try_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
     let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)

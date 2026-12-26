@@ -1,12 +1,12 @@
-namespace assay
+namespace shakedown
 
 @derive(cli.Command, Eq, Show)
-@cli.Command(name: "assay", about: "Proves that a build works on a real stage, and remembers how far it got")
+@cli.Command(name: "shakedown", about: "Proves that a build works on a real stage, and remembers how far it got")
 enum Args {
     @cli.Command(help: "Go on from the first step that hasn't passed; a proved stage is then removed")
     Run {
         @cli.Command(value_name: "FILE", help: "The plan")
-        plan: str = "assay.toml",
+        plan: str = "shakedown.toml",
         @cli.Command(help: "Leave a proved stage up")
         keep: bool = false,
         @cli.Command(help: "Ask again what is already known: repeat checks that passed, and accept a build that was refuted")
@@ -17,7 +17,7 @@ enum Args {
     @cli.Command(help: "Remove a stage and its credentials")
     Down {
         @cli.Command(value_name: "FILE", help: "The plan")
-        plan: str = "assay.toml",
+        plan: str = "shakedown.toml",
         @cli.Command(positional: true, value_name: "STAGE")
         stage: str,
     },
@@ -29,9 +29,9 @@ const REFUSED: u8 = 2
 
 fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys } {
-        // Otherwise `| tee log` and Ctrl-C would end assay before it has recorded anything.
+        // Otherwise `| tee log` and Ctrl-C would end shakedown before it has recorded anything.
         std.sys.Process.ignore_sigpipe()
-        cli.run_as("assay", "0.2.0") { args => answer(args) }
+        cli.run_as("shakedown", "0.2.0") { args => answer(args) }
     }
 }
 
@@ -52,7 +52,7 @@ fn answer(args: Args) -> u8 needs { Machine } {
 }
 
 fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("assay: $why")
+    std.sys.Stdio.eprintln("shakedown: $why")
     REFUSED
 }
 

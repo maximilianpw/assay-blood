@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 /// The record to go on with: for `down` the open one, for `run` the open one of this build. Otherwise a new one.
 fn record_for(plan: Plan, stage: str, places: Places, action: Action, mut redactor: Redactor, signals: std.sys.SignalWatcher) -> Record
@@ -28,7 +28,7 @@ fn record_for(plan: Plan, stage: str, places: Places, action: Action, mut redact
     }
     if subject == open.subject {
         if !open.ended.is_empty() && !std.sys.Fs.exists(places.born)? {
-            say("$$ASSAY_SECRETS was emptied by a reboot or a logout since $stage was started, and steps that passed aren't repeated.\nIf a step needs something from it, remove the stage and start again: assay down $stage --plan ${open.plan}\n")
+            say("$$SHAKEDOWN_SECRETS was emptied by a reboot or a logout since $stage was started, and steps that passed aren't repeated.\nIf a step needs something from it, remove the stage and start again: shakedown down $stage --plan ${open.plan}\n")
         }
         return open.clone()
     }
@@ -64,7 +64,7 @@ fn refuse_if_claimed(record: Record, plan: Plan, stage: str, action: Action) nee
     }
     if record.on_stage == .Nothing { return }
     if record.taking_down && action is .Run { .. } {
-        fail Refusal { why: "$stage is being taken down. Finish that first: assay down $stage --plan ${record.plan}" }
+        fail Refusal { why: "$stage is being taken down. Finish that first: shakedown down $stage --plan ${record.plan}" }
     }
     if plan.down.is_empty() || plan.path == record.plan { return }
     // Another plan's [[down]] would remove its own things, and the record would then say that all is gone.
@@ -114,7 +114,7 @@ fn end_cut_off(mut record: Record, step: str, places: Places, redactor: Redactor
 {
     let (facts, problem) = read_facts(places.facts, redactor)
     // The file is made before a step starts, and is in memory.
-    let loss = if std.sys.Fs.exists(places.facts)? { problem } else { "What it wrote to $$ASSAY_FACTS is gone, because of a reboot or a logout. Something it created may still be there." }
+    let loss = if std.sys.Fs.exists(places.facts)? { problem } else { "What it wrote to $$SHAKEDOWN_FACTS is gone, because of a reboot or a logout. Something it created may still be there." }
     say("The last run was cut off during \"$step\". $loss")
     let log = log_name(record.starts, step)
     record.write(.Ended { result: Ended { at: now_text(), step: step.clone(), verdict: .Stopped, why: "the run was cut off. $loss", attempts: 1, ms: 0, log, facts } })?
@@ -127,7 +127,7 @@ fn subject_of(plan: Plan, stage: str, places: Places, mut redactor: Redactor, si
     let transcript = Transcript.new(places.subject_log)
     transcript.live = false
     let limit_ns = 120 * SECOND
-    let order = Order { run: plan.subject.clone(), root: plan.root.clone(), env: [("ASSAY_STAGE", stage.clone())], limit_ns, running_file: places.running.clone() }
+    let order = Order { run: plan.subject.clone(), root: plan.root.clone(), env: [("SHAKEDOWN_STAGE", stage.clone())], limit_ns, running_file: places.running.clone() }
     let ending = attempt(order, mut transcript, mut redactor, signals)?
     if ending is .Interrupted { signal } { fail Interrupted { signal } }
     let subject = transcript.last_line(0)

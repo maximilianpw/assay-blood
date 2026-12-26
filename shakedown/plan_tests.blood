@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 const GOOD_PLAN: str = r#"
 app = "shop"
@@ -12,11 +12,11 @@ wait = "2m"
 "#
 
 fn refusal_of(text: str) -> str {
-    try { let _ = parse_plan(text, "/x/assay.toml")?; "" } catch { PlanError { why } => why }
+    try { let _ = parse_plan(text, "/x/shakedown.toml")?; "" } catch { PlanError { why } => why }
 }
 
 test "a plan says which stages it may touch" {
-    let plan = parse_plan(GOOD_PLAN, "/x/ops/assay.toml")?
+    let plan = parse_plan(GOOD_PLAN, "/x/ops/shakedown.toml")?
     assert plan.root == "/x"
     assert plan.steps[0].wait_ns == 120 * SECOND
     for stage in ["preview-1", "preview-abc", "nightly"] {
@@ -51,7 +51,7 @@ test "a plan that would be misread is refused" {
     assert refusal_of(GOOD_PLAN.replace("shop", "../shop")).contains("small letters")
     assert refusal_of(GOOD_PLAN.replace(r#"["preview-*", "nightly"]"#, "[]")).contains("stages is empty")
     assert refusal_of(GOOD_PLAN.replace("\"..\"", "2")).contains("root must be a folder")
-    assert refusal_of("app = ").contains("/x/assay.toml:1")
+    assert refusal_of("app = ").contains("/x/shakedown.toml:1")
 }
 
 test "a plan can run in a folder that is a link, but not in one that is missing" {

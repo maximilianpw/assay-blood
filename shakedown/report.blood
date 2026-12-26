@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 pub fn duration_text(ms: u64) -> str {
     if ms < 60_000 { return "${ms / 1000}.${ms % 1000 / 100}s" }

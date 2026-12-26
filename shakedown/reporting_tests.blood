@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 test "the commands in a report work, and a removed stage isn't called up" {
     provide { std.sys.Host, std.sys.ProcSys } {
@@ -6,7 +6,7 @@ test "the commands in a report work, and a removed stage isn't called up" {
             let plan = r#"
                 [[step]]
                 check = "apart"
-                run = "test -e fixed || exit $ASSAY_REFUTED"
+                run = "test -e fixed || exit $SHAKEDOWN_REFUTED"
                 [[step]]
                 do = "create"
                 run = "test -e ready"
@@ -16,7 +16,7 @@ test "the commands in a report work, and a removed stage isn't called up" {
             "#
             assert box.run(plan)?.status == 1
             box.write("fixed", "")?
-            assert box.run(plan, stage: "preview-2", again: true)?.said.contains("Go on: assay run preview-2 --plan")
+            assert box.run(plan, stage: "preview-2", again: true)?.said.contains("Go on: shakedown run preview-2 --plan")
             box.write("ready", "")?
             assert box.run(plan, stage: "preview-2")?.status == 0
             let report = box.last_record("preview-2")?.text_of("report.txt")?
@@ -37,7 +37,7 @@ test "a proved stage that was kept is only offered for removal" {
                 do = "destroy"
                 run = "true"
             "#, keep: true)?
-            assert seen.said.contains("Remove it: assay down preview-1")
+            assert seen.said.contains("Remove it: shakedown down preview-1")
             assert !seen.said.contains("Go on")
         }?
     }

@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 /// A shorter value would black out half the log.
 const SHORTEST_SECRET: u64 = 6

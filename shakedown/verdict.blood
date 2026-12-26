@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 /// What running one step established. A step that ends in any way it didn't choose is `Broken`:
 /// that says something about the step, never about the app.

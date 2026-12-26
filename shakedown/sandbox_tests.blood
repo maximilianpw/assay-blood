@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 // What the other test files share. There are no tests in it.
 
@@ -12,7 +12,7 @@ struct RunOptions {
     keep: bool = false,
     again: bool = false,
     subject: str = "cat build",
-    plan: str = "assay.toml",
+    plan: str = "shakedown.toml",
 }
 
 struct Seen {
@@ -23,7 +23,7 @@ struct Seen {
 }
 
 fn in_sandbox(body: |Sandbox| -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
-    std.test.with_temp_dir("assay-") { folder =>
+    std.test.with_temp_dir("shakedown-") { folder =>
         let box = Sandbox { folder: folder.clone() }
         box.write("build", "b1")?
         body(box)?

@@ -1,8 +1,8 @@
-namespace assay
+namespace shakedown
 
 /// What becomes of `printed` while the secrets folder holds this one file.
 fn shown(file: str, content: str, printed: str) -> str needs { std.sys.Env, std.sys.Fs } fails { regex.Refused, std.sys.IoError } {
-    std.test.with_temp_dir("assay-") { folder =>
+    std.test.with_temp_dir("shakedown-") { folder =>
         std.sys.Fs.write_atomic(std.path.join(folder, file), content)?
         Redactor.open(folder, ["preview-1"])?.hide(printed)
     }?

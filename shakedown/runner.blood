@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 @derive(Eq, Show)
 pub struct Refusal {
@@ -32,7 +32,7 @@ pub fn act(roots: Roots, plan: Plan, stage: str, action: Action) -> u8
     if !is_plain_name(stage) { fail Refusal { why: "\"$stage\" can't be a stage: use small letters, digits and dashes" } }
     if !plan.allows(stage) { fail Refusal { why: "${plan.path} may only touch ${std.text.join(plan.stages, ", ")}, not \"$stage\"" } }
     let places = places_of(roots, plan.app, stage)?
-    let .Some(lock) = try_lock(places.lock)? else { fail Refusal { why: "another assay is working on ${plan.app} $stage" } }
+    let .Some(lock) = try_lock(places.lock)? else { fail Refusal { why: "another shakedown is working on ${plan.app} $stage" } }
     defer std.sys.Fs.close_quiet(move lock)
     refuse_if_orphaned(places)?
     let watched: Vec<std.sys.Signal> = [.Int, .Term]
@@ -87,11 +87,11 @@ fn act_watched(plan: Plan, stage: str, places: Places, action: Action, signals: 
 fn what_next(session: Session) -> str needs { std.sys.Fs } {
     let record = session.record
     if !record.left_up() { return "" }
-    let remove = "Remove it: assay down ${record.stage} --plan ${record.plan}\n"
+    let remove = "Remove it: shakedown down ${record.stage} --plan ${record.plan}\n"
     if record.taking_down || record.outcome == .Proved { return "Still up     $remove" }
     let refuted = standing_refutations(session.places.app_folder, record.subject, session.plan.steps) ?? []
     let again = if refuted.is_empty() { "" } else { " --again" }
-    "Still up     Go on: assay run ${record.stage}$again --plan ${session.plan.path}\n             $remove"
+    "Still up     Go on: shakedown run ${record.stage}$again --plan ${session.plan.path}\n             $remove"
 }
 
 fn show_report(session: Session, next: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 test "two runs can't share a stage" {
     provide { std.sys.Host, std.sys.ProcSys } {
@@ -11,7 +11,7 @@ test "two runs can't share a stage" {
                 check = "answers"
                 run = "true"
             "#)?
-            assert seen.refused == "another assay is working on shop preview-1"
+            assert seen.refused == "another shakedown is working on shop preview-1"
         }?
     }
 }
@@ -22,7 +22,7 @@ test "a new build on a stage that is still up can take the old one's things down
             let create = r#"
                 [[step]]
                 do = "create"
-                run = "echo DB=db-1 >> $ASSAY_FACTS; exit 2"
+                run = "echo DB=db-1 >> $SHAKEDOWN_FACTS; exit 2"
             "#
             let probe = r#"
                 [[step]]
@@ -52,7 +52,7 @@ test "a record that was moved to another stage is refused" {
             let plan = r#"
                 [[step]]
                 do = "create"
-                run = "echo DB=db-1 >> $ASSAY_FACTS; exit 2"
+                run = "echo DB=db-1 >> $SHAKEDOWN_FACTS; exit 2"
                 [[down]]
                 do = "destroy"
                 run = "echo $DB > destroyed"
@@ -142,7 +142,7 @@ test "a second plan can't remove what the first one made" {
             assert box.run(first, keep: true)?.status == 0
             assert box.run(second, plan: "second.toml")?.refused.contains("removes it in another way")
             assert box.down(second, plan: "second.toml")?.refused.contains("removes it in another way")
-            box.write("assay.toml", "app = ")?
+            box.write("shakedown.toml", "app = ")?
             assert box.down(second, plan: "second.toml")?.refused.contains("can't be read now")
             assert box.down(first)?.status == 0
         }?
@@ -155,13 +155,13 @@ test "what the last build left on a stage isn't held against the next one" {
             let plan = r#"
                 [[step]]
                 check = "nothing exists"
-                run = "test ! -e db || { echo db is there; exit $ASSAY_REFUTED; }"
+                run = "test ! -e db || { echo db is there; exit $SHAKEDOWN_REFUTED; }"
                 [[step]]
                 do = "create"
                 run = "touch db"
                 [[step]]
                 check = "answers"
-                run = "test `cat build` = b2 || exit $ASSAY_REFUTED"
+                run = "test `cat build` = b2 || exit $SHAKEDOWN_REFUTED"
                 [[down]]
                 do = "destroy"
                 run = "rm -f db"
@@ -206,7 +206,7 @@ test "advice on a stage that stays doesn't send anyone to a removal it doesn't h
             let plan = r#"
                 [[step]]
                 check = "answers the new way"
-                run = "test `cat build` = b1 || exit $ASSAY_REFUTED"
+                run = "test `cat build` = b1 || exit $SHAKEDOWN_REFUTED"
                 [[step]]
                 do = "deploy"
                 run = "true"

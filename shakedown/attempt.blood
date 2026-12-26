@@ -1,4 +1,4 @@
-namespace assay
+namespace shakedown
 
 const ROUND_NS: u64 = 50_000_000
 const GRACE_NS: u64 = 5_000_000_000
@@ -79,12 +79,12 @@ pub fn attempt(order: Order, mut transcript: Transcript, mut redactor: Redactor,
 fn start(order: Order) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     // Otherwise the message would be that `sh` can't be found.
     if !(std.sys.Fs.stat(std.sys.Fs.resolve(order.root)?)?.kind is .Dir) { fail std.sys.IoError { kind: .NotFound, path: order.root.clone() } }
-    let env = std.sys.Env.snapshot().set("ASSAY_RUNNING", order.running_file)?
+    let env = std.sys.Env.snapshot().set("SHAKEDOWN_RUNNING", order.running_file)?
     for (name, value) in order.env { env = env.set(name, value)? }
     let command = std.sys.Command {
-        // stderr goes where stdout goes, which keeps their order. The shell notes itself, because assay could be
+        // stderr goes where stdout goes, which keeps their order. The shell notes itself, because shakedown could be
         // killed between starting it and noting it. Not by an argument: `pkill -f STAGE` in a step would match that.
-        args: ["-c", "exec 2>&1; echo $$$$ >| \"$$ASSAY_RUNNING\" || exit 1; unset ASSAY_RUNNING\n${order.run}"],
+        args: ["-c", "exec 2>&1; echo $$$$ >| \"$$SHAKEDOWN_RUNNING\" || exit 1; unset SHAKEDOWN_RUNNING\n${order.run}"],
         cwd: order.root.clone(),
         env: .Some(["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()]),
         ..std.sys.command("sh")
@@ -99,7 +99,8 @@ fn follow(mut child: std.sys.IoChild, limit_ns: u64, mut transcript: Transcript,
 {
     let until = std.sys.Clock.now() + limit_ns
     loop {
-        // Lines wait one round, so that `create-key | tee $ASSAY_SECRETS/key` has most likely written the file before they are shown.
+        // Lines wait one round, so that `create-key | tee $SHAKEDOWN_SECRETS/key` has most likely written the file
+        // before they are shown.
         let heard = whole_lines(transcript.raw.view_of())
         let open = listen(mut child, mut transcript)?
         transcript.pass_on(mut redactor, heard)?
